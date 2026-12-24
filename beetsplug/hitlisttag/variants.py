@@ -1,18 +1,21 @@
-"""Version suffixes on track titles: which ones name the charted recording.
+"""Version suffixes on track titles, and resolving a track despite them.
 
 A track title such as "Levels (radio edit)" carries a suffix that names a
 version of the song. `split_suffix` peels the last suffix off a title,
 `same_recording` decides whether a suffix still names the same recording, and
 `shorter_titles` yields the titles a lookup may fall back to, as far as the
-`variants` setting allows.
+`variants` setting allows. `resolve` looks a track up in the song catalog by
+its title and then by those shorter ones, chart by chart.
 """
 
 from __future__ import annotations
 
 import re
 from collections.abc import Iterator
+from dataclasses import dataclass, field
 
-from .lookup import match_key, normalize
+from .catalog import CatalogIndex
+from .lookup import LookupResult, Placement, match_key, normalize
 
 VARIANTS = ("strict", "recording", "loose")
 
@@ -109,3 +112,85 @@ def shorter_titles(title: str, variants: str) -> Iterator[str]:
             return
         yield base
         title = base
+
+
+@dataclass(frozen=True)
+class Conflict:
+    """The full and a shorter title belong to different catalog songs."""
+
+    owner: str  # catalog song id the full title resolved to
+    other: str  # the shorter title's
+    charts: list[str]  # sorted; charts left unresolved because of it
+
+
+@dataclass
+class Resolution:
+    """What a track gets per chart, and why it gets nothing where it doesn't."""
+
+    placements: dict[str, list[Placement]] = field(default_factory=dict)
+    ambiguous_charts: set[str] = field(default_factory=set)
+    unbound_charts: set[str] = field(default_factory=set)
+    shortened: dict[str, str] = field(default_factory=dict)  # chart -> title used
+    conflict: Conflict | None = None
+    suggestion: str | None = None  # shorter title that charted; only on a miss
+    unnormalizable: bool = False
+
+    @property
+    def is_miss(self) -> bool:
+        return not (self.unnormalizable or self.conflict or _decided(self))
+
+
+def resolve(index: CatalogIndex, artist: str, title: str, variants: str) -> Resolution:
+    """Look a track up by its title, then fill the charts it left undecided
+    from shorter titles, nearest first, as far as ``variants`` allows.
+
+    A shorter title belonging to another catalog song than the track's ends the
+    search: the two may be separate on purpose.
+    """
+    full = index.lookup(artist, title)
+    if full.unnormalizable:
+        return Resolution(unnormalizable=True)
+    result = Resolution()
+    _fill(result, full, None)
+    owner = full.catalog_song
+    for shorter in shorter_titles(title, variants):
+        found = index.lookup(artist, shorter, unclaimed=True)
+        other = found.catalog_song
+        if owner is not None and other is not None and other != owner:
+            # A chart the other song holds back as dangling is not lost here.
+            lost = set(found.placements) - found.unbound_charts - _decided(result)
+            if lost:
+                result.conflict = Conflict(owner, other, sorted(lost))
+            break
+        owner = owner or other
+        _fill(result, found, shorter)
+    if result.is_miss:
+        result.suggestion = _charted(index, artist, title)
+    return result
+
+
+def _decided(result: Resolution) -> set[str]:
+    """The charts a shorter title may no longer fill."""
+    return set(result.placements) | result.ambiguous_charts | result.unbound_charts
+
+
+def _fill(result: Resolution, found: LookupResult, shorter: str | None) -> None:
+    """Add what ``found`` says about the charts ``result`` has not decided."""
+    decided = _decided(result)
+    result.unbound_charts |= found.unbound_charts - decided
+    for chart, placements in found.placements.items():
+        # A partly dangling chart gives nothing: half a history is not written.
+        if chart not in decided and chart not in found.unbound_charts:
+            result.placements[chart] = placements
+            if shorter is not None:
+                result.shortened[chart] = shorter
+    result.ambiguous_charts |= found.ambiguous_charts - decided
+
+
+def _charted(index: CatalogIndex, artist: str, title: str) -> str | None:
+    """The nearest shorter title that charted, whatever suffix it drops."""
+    for shorter in shorter_titles(title, "loose"):
+        found = index.lookup(artist, shorter, unclaimed=True)
+        if found.placements or found.ambiguous_charts:
+            return shorter
+    return None
