@@ -145,8 +145,8 @@ def resolve(index: CatalogIndex, artist: str, title: str, variants: str) -> Reso
     from shorter titles, nearest first, as far as ``variants`` allows.
 
     A shorter title belonging to another catalog song than the track's ends the
-    filling: the two may be separate on purpose. The charts that this title and
-    the still shorter ones would have filled are reported as the conflict.
+    filling: the two may be separate on purpose. The undecided charts that this
+    title or a still shorter one has placements for are reported as the conflict.
     """
     full = index.lookup(artist, title)
     if full.unnormalizable:
@@ -155,8 +155,7 @@ def resolve(index: CatalogIndex, artist: str, title: str, variants: str) -> Reso
     _fill(result, full, None)
     owner = full.catalog_song
     other: str | None = None
-    # Past another catalog song, what filling would have gone on to decide.
-    withheld = Resolution()
+    lost: set[str] = set()
     for shorter in shorter_titles(title, variants):
         found = index.lookup(artist, shorter, unclaimed=True)
         if other is None:
@@ -166,15 +165,10 @@ def resolve(index: CatalogIndex, artist: str, title: str, variants: str) -> Reso
                 _fill(result, found, shorter)
                 continue
             other = song
-            withheld = Resolution(
-                placements=dict(result.placements),
-                ambiguous_charts=set(result.ambiguous_charts),
-                unbound_charts=set(result.unbound_charts),
-            )
-        _fill(withheld, found, shorter)
-    lost = sorted(set(withheld.placements) - set(result.placements))
+        # Also a chart a nearer title holds back: it must show up somewhere.
+        lost |= set(found.placements) - found.unbound_charts - _decided(result)
     if lost:
-        result.conflict = Conflict(owner, other, lost)
+        result.conflict = Conflict(owner, other, sorted(lost))
     if result.is_miss:
         result.suggestion = _charted(index, artist, title)
     return result

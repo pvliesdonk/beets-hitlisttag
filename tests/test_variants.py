@@ -366,9 +366,9 @@ class TestResolve:
         assert result.placements == {"top100": _at("top100", 1)}
         assert result.conflict == Conflict("1", "2", lost)
 
-    def test_conflict_leaves_out_a_chart_a_nearer_title_holds_back(self):
-        # Song 2 holds top40 back as dangling, so the plain "Song" listed there
-        # would not have filled it either.
+    def test_conflict_lists_a_chart_a_nearer_title_holds_back(self):
+        # Song 2 holds top40 back as dangling; left off, the history under the
+        # plain "Song" would be lost without appearing anywhere.
         full, mono = "Song (mono) (radio edit)", "Song (mono)"
         result = _resolve(
             [_chart("top100", full), _chart("top2000", mono), _chart("top40", "Song")],
@@ -381,7 +381,25 @@ class TestResolve:
             ),
             title=full,
         )
-        assert result.conflict == Conflict("1", "2", ["top2000"])
+        assert result.conflict == Conflict("1", "2", ["top2000", "top40"])
+
+    @pytest.mark.parametrize("held", ["dangling", "ambiguous"])
+    def test_conflict_lists_a_chart_the_other_song_cannot_give(self, held):
+        full, mono = "Song (mono) (radio edit)", "Song (mono)"
+        if held == "dangling":
+            top40 = _chart("top40", "Song")
+            links = [_link("top40", "99", "Gone")]
+        else:
+            top40 = _chart("top40", mono, "Song [mono]", "Song")
+            links = [_link("top100", "2", mono)]
+        result = _resolve(
+            [_chart("top100", full, mono), top40],
+            _song("1", full, _link("top100", "1", full)),
+            _song("2", mono, *links, alias=mono),
+            title=full,
+        )
+        assert result.placements == {"top100": _at("top100", 1)}
+        assert result.conflict == Conflict("1", "2", ["top40"])
 
     def test_claimed_raw_song_never_fills(self):
         # "Levels" belongs to both songs, so to neither: ambiguous, not gone.
