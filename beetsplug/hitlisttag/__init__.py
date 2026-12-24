@@ -18,6 +18,7 @@ from mediafile import MediaFile, UnreadableFileError
 from . import curate
 from .acquire import acquire_chart
 from .catalog import (
+    Catalog,
     CatalogError,
     CatalogIndex,
     bind_links,
@@ -37,9 +38,9 @@ from .charts import (
 )
 from .curate import CurationError
 from .dataset import DatasetError, read_dataset
-from .generate import RunReport, build_chart, merge_charts
+from .generate import RunReport, build_chart, merge_charts, one_per_edition
 from .ingest import DiscoveryError, discover_ingestors
-from .lookup import SongLookupIndex
+from .variants import VARIANTS, resolve
 
 log = beets_logging.getLogger("beets.hitlisttag")
 
@@ -172,6 +173,7 @@ class HitlistTag(BeetsPlugin):
                 "hitlists": DEFAULT_HITLISTS,
                 "dataset_dir": None,
                 "ingestor_dir": "ingestors",
+                "variants": "recording",
             }
         )
 
@@ -250,6 +252,16 @@ class HitlistTag(BeetsPlugin):
         if not path.is_absolute():
             path = Path(config.config_dir()) / path
         return path
+
+    @property
+    def variants(self) -> str:
+        """Which version suffixes chartsgen may drop from a title to match it."""
+        try:
+            return self.config["variants"].as_choice(VARIANTS)
+        except confuse.ConfigError as err:
+            raise ui.UserError(
+                f"hitlisttag: variants must be one of {', '.join(VARIANTS)}"
+            ) from err
 
     def loaded(self):
         self._log.info("HitlistTag plugin loaded")
@@ -534,6 +546,7 @@ class HitlistTag(BeetsPlugin):
         self, lib: Library, opts: CommonOptionsParser, args: list[str]
     ) -> None:
         """Generate CHARTS tags from the chart dataset (chartsgen command)."""
+        variants = self.variants
         dataset_dir = self.dataset_dir
         if dataset_dir is None:
             raise ui.UserError(
@@ -550,12 +563,18 @@ class HitlistTag(BeetsPlugin):
                 f"hitlisttag: no chart data found under {dataset_dir}; "
                 "check dataset_dir and the dataset files' chart names"
             )
-        index = SongLookupIndex.from_datasets(datasets, self._log)
+        try:
+            catalog = read_catalog(catalog_path(dataset_dir), self._log)
+        except CatalogError as err:
+            raise ui.UserError(f"hitlisttag: {err}") from err
+        # A link that re-binds is used but not written back: a tag command
+        # writing the curation store would be a surprise.
+        index = CatalogIndex.from_datasets(datasets, catalog, self._log)
 
         report = RunReport()
         fmt = self.config["format"].get(str)
         for item in lib.items(ui.decargs(args)):
-            self._generate_item(item, index, report, fmt, hitlists)
+            self._generate_item(item, index, catalog, variants, report, fmt, hitlists)
         for line in report.lines():
             ui.print_(line)
 
@@ -862,7 +881,9 @@ class HitlistTag(BeetsPlugin):
     def _generate_item(
         self,
         item: Item,
-        index: SongLookupIndex,
+        index: CatalogIndex,
+        catalog: Catalog,
+        variants: str,
         report: RunReport,
         fmt: str,
         hitlists: dict[str, list[str]],
@@ -903,28 +924,46 @@ class HitlistTag(BeetsPlugin):
                 )
                 report.unparseable_tags.append(display)
 
-        result = index.lookup(item.artist, item.title)
+        result = resolve(index, item.artist, item.title, variants)
         if result.unnormalizable:
             report.unnormalizable.append(display)
             return
         if result.ambiguous_charts:
             report.ambiguous.append((display, sorted(result.ambiguous_charts)))
+        if result.unbound_charts:
+            report.relink.append((display, sorted(result.unbound_charts)))
+        if conflict := result.conflict:
+            songs = ", ".join(
+                f"@{sid} {catalog.songs[sid].artist} - {catalog.songs[sid].title}"
+                for sid in (conflict.owner, conflict.other)
+            )
+            report.conflicts.append((display, f"{', '.join(conflict.charts)}: {songs}"))
         if result.is_miss:
+            if result.suggestion is not None:
+                display += f" [charted as: {item.artist} - {result.suggestion}]"
             report.unmatched.append(display)
             return
         if not result.placements:
-            return  # ambiguous in every matched chart; already reported
+            return  # every matched chart is held back; already reported
 
-        generated = [
-            build_chart(chart, hitlists[chart], placements)
-            for chart, placements in sorted(result.placements.items())
-        ]
+        generated = []
+        clashing = []
+        for chart, placements in sorted(result.placements.items()):
+            kept, clash = one_per_edition(hitlists[chart], placements)
+            if clash:
+                clashing.append(chart)
+            generated.append(build_chart(chart, hitlists[chart], kept))
+        if clashing:
+            report.clashes.append((display, clashing))
+        for chart, title in sorted(result.shortened.items()):
+            self._log.debug("{}: {} matched as {!r}", display, chart, title)
         item.charts = merge_charts(existing, generated)
         if parsed and _same_charts(raw, item.charts):
             # The file already holds exactly this: don't rewrite it, but
             # bring the database up to it, since the database may lag.
             self.update_item(item)
             report.generated += 1
+            report.shortened += bool(result.shortened)
             report.unchanged += 1
             return
         if not item.try_write():
@@ -932,3 +971,4 @@ class HitlistTag(BeetsPlugin):
             return
         self.update_item(item)
         report.generated += 1
+        report.shortened += bool(result.shortened)
