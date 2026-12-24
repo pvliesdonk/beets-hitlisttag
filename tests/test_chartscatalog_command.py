@@ -10,12 +10,11 @@ from types import SimpleNamespace
 import pytest
 from beets import config, ui
 from beets.plugins import find_plugins, load_plugins
+from mediafile import MediaFile
 
 from beetsplug.hitlisttag import HitlistTag
-from beetsplug.hitlisttag.catalog import CatalogIndex, read_catalog
-from beetsplug.hitlisttag.dataset import read_dataset
+from beetsplug.hitlisttag.catalog import write_catalog_file
 from beetsplug.hitlisttag.seedfile import SeedFileError, read_entries, write_entries
-from beetsplug.hitlisttag.variants import resolve
 
 RSRC = Path(__file__).parent / "rsrc"
 HITLISTS = {"top40": ["year", "week"], "top2000": ["year"]}
@@ -660,6 +659,13 @@ def _entries(env):
     return {(e.artist, e.title): e for e in read_entries(env.file)}
 
 
+def _note(env, title, note, answer=None):
+    entries = read_entries(env.file)
+    (entry,) = [e for e in entries if e.title == title]
+    entry.note, entry.answer = note, answer
+    write_entries(env.file, entries)
+
+
 def _answer(env, answers):
     entries = read_entries(env.file)
     for entry in entries:
@@ -790,17 +796,23 @@ class TestSeed:
 
         assert (seeding.data / "catalog.json").read_bytes() == catalog
         assert seeding.file.read_bytes() == marked
-        assert capsys.readouterr().out.endswith("nothing to change\n")
+        out = capsys.readouterr().out
+        assert "0 placed by rule, 1 by answer" in out
+        assert out.endswith("nothing to change\n")
 
-    def test_seed_then_chartsgen(self, seeding):
+    def test_seed_then_chartsgen(self, seeding, tmp_path):
+        media = tmp_path / "track.mp3"
+        media.write_bytes((RSRC / "empty.mp3").read_bytes())
+        item = _track(seeding, "Pretend Act ft Friend", "Made Up Tune", top40=[TOP])
+        item.path = str(media)
+        item.store()
         _seed_file(seeding, yes=True)
-        datasets = read_dataset(seeding.data, seeding.plugin.hitlists, log)
-        catalog = read_catalog(seeding.data / "catalog.json", log)
-        index = CatalogIndex.from_datasets(datasets, catalog, log)
-        found = resolve(index, "Pretend Act feat. Friend", "Made Up Tune", "recording")
-        assert [(p.axes, p.position) for p in found.placements["top40"]] == [
-            ({"year": 1970, "week": 1}, 1)
-        ]
+
+        seeding.plugin.generate(seeding.helper.lib, SimpleNamespace(), ["ft Friend"])
+
+        (chart,) = json.loads(MediaFile(media).charts)
+        assert chart["name"] == "top40"
+        assert chart["positions"] == _tag("top40", [TOP])["positions"]
 
     def test_library_and_files_untouched(self, seeding, tmp_path):
         media = tmp_path / "track.mp3"
@@ -951,6 +963,134 @@ class TestSeed:
         assert "more may be placed by running this again" in out
         _seed_file(two_rounds, yes=True)
         assert "1 placed by rule, 0 by answer" in capsys.readouterr().out
+
+    @pytest.mark.parametrize("note", [None, "looked up"])
+    def test_a_question_the_run_would_settle_stays_until_it_is_written(
+        self, seeding, monkeypatch, note
+    ):
+        """The other edition's placement makes this track match, but only once
+        it is written."""
+        edition = "Made Up Tune (radio edit)"
+        key = ("Pretend Act feat. Friend", edition)
+        _track(seeding, *key, top40=[TOP, (1970, 2, 30)])
+        monkeypatch.setattr(ui, "input_yn", lambda *a, **k: False)
+        _seed_file(seeding)
+        _note(seeding, edition, note)
+        before = seeding.file.read_bytes()
+
+        _seed_file(seeding)
+
+        assert _entries(seeding)[key].reason == "some positions name no song"
+        assert seeding.file.read_bytes() == before
+        _seed_file(seeding, yes=True)
+        entry = _entries(seeding).get(key)
+        assert (entry and entry.note) == note
+        before = seeding.file.read_bytes()
+        _seed_file(seeding, yes=True)
+        assert seeding.file.read_bytes() == before
+
+    def test_an_edit_at_the_prompt_stops_the_run(self, seeding, monkeypatch):
+        def edit(*args, **kwargs):
+            _note(seeding, "Made Up Tune", "wrong tag", False)
+            return True
+
+        monkeypatch.setattr(ui, "input_yn", edit)
+        with pytest.raises(ui.UserError, match="^hitlisttag: .*changed.*run .*again"):
+            _seed_file(seeding)
+
+        entry = _entries(seeding)[("Pretend Act feat. Friend", "Made Up Tune")]
+        assert (entry.answer, entry.note, entry.placed) == (False, "wrong tag", None)
+        assert not (seeding.data / "catalog.json").exists()
+
+    def test_an_edit_while_the_library_is_read_stops_the_run(
+        self, seeding, monkeypatch
+    ):
+        _seed_file(seeding, yes=True)
+        catalog = (seeding.data / "catalog.json").read_bytes()
+        read = seeding.plugin._tagged_library
+
+        def edit(*args):
+            _note(seeding, "Nonsense", "just now", False)
+            return read(*args)
+
+        monkeypatch.setattr(seeding.plugin, "_tagged_library", edit)
+        with pytest.raises(ui.UserError, match="^hitlisttag: .*changed.*run .*again"):
+            _seed_file(seeding, yes=True)
+        assert _entries(seeding)[("Wrong Band", "Nonsense")].note == "just now"
+        assert (seeding.data / "catalog.json").read_bytes() == catalog
+
+    def test_an_edit_before_the_marks_is_kept(self, seeding, monkeypatch, no_prompt):
+        def write(*args):
+            write_catalog_file(*args)
+            _note(seeding, "Nonsense", "just now", False)
+
+        monkeypatch.setattr("beetsplug.hitlisttag.write_catalog_file", write)
+        with pytest.raises(ui.UserError, match="the catalog is written, but .*changed"):
+            _seed_file(seeding, yes=True)
+        assert _entries(seeding)[("Wrong Band", "Nonsense")].note == "just now"
+
+        _seed_file(seeding)
+        entries = _entries(seeding)
+        assert entries[("Wrong Band", "Nonsense")].note == "just now"
+        placed = entries[("Pretend Act feat. Friend", "Made Up Tune")]
+        assert (placed.reason, placed.placed) == ("clear", "@1")
+
+    def test_an_interruption_before_the_marks_loses_no_placement(
+        self, seeding, monkeypatch, no_prompt
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(ui, "input_yn", lambda *a, **k: False)
+            _seed_file(seeding)
+        _note(seeding, "Made Up Tune", "checked by hand")
+        unmarked = seeding.file.read_bytes()
+        _seed_file(seeding, yes=True)
+        marked = seeding.file.read_bytes()
+        assert marked != unmarked
+        seeding.file.write_bytes(unmarked)
+
+        _seed_file(seeding)
+
+        assert seeding.file.read_bytes() == marked
+
+    def test_an_open_entry_its_track_does_not_reach_is_not_marked(self, seeding):
+        """The catalog holds the song under the shorter title, which ``strict``
+        never tries."""
+        config["hitlisttag"]["variants"] = "strict"
+        _run(seeding, "alias", "top40:3", "Remix Act ft X - Dance", yes=True)
+        title = "Dance (radio edit)"
+        _track(seeding, "Remix Act ft X", title, top40=[(1970, 1, 3), (1970, 2, 30)])
+        for _ in range(2):
+            _seed_file(seeding, yes=True)
+            entry = _entries(seeding)[("Remix Act ft X", title)]
+            assert entry.reason == "some positions name no song"
+            assert entry.placed is None
+
+    def test_a_note_outlasts_a_missing_chart_file(self, seeding, monkeypatch, capsys):
+        songs = {"9": {"artist": "Some Act", "title": "Some Song"}}
+        edition = {
+            "axes": {"year": 1999},
+            "size": 10,
+            "entries": [{"position": 1, "songs": ["9"]}],
+        }
+        _dataset(seeding, "top2000", songs, [edition])
+        monkeypatch.setattr(ui, "input_yn", lambda *a, **k: False)
+        _seed_file(seeding)
+        _note(seeding, "Nonsense", "searched, unsure")
+        _note(seeding, "Made Up Tune", "looks right")
+        before = seeding.file.read_bytes()
+        entries = _entries(seeding)
+        chart = seeding.data / "top40.json"
+        chart.rename(chart.with_suffix(".away"))
+        capsys.readouterr()
+
+        for _ in range(2):
+            _seed_file(seeding)
+            assert _entries(seeding) == {k: e for k, e in entries.items() if e.note}
+            assert "  0 waiting for an answer" in capsys.readouterr().out
+
+        chart.with_suffix(".away").rename(chart)
+        _seed_file(seeding)
+        assert seeding.file.read_bytes() == before
 
     def test_a_song_without_a_usable_name_is_warned_about_once(self, seeding, said):
         """Placing builds the lookup again, in every round."""

@@ -408,8 +408,9 @@ def update(
     catalog: Catalog,
     live: Mapping[str, LiveChart],
 ) -> list[Entry]:
-    """The new file's entries: the answered and placed ones, and one for what
-    each candidate shows that none of those covers."""
+    """The new file's entries: the answered and placed ones, one for what each
+    candidate shows that none of those covers, and, as the object given, each
+    open one whose note would otherwise be lost."""
     holders = _holders(catalog, live)
     kept: list[Entry] = []
     unanswered: dict[tuple[str, str], list[Entry]] = {}
@@ -454,11 +455,25 @@ def update(
         held = new.setdefault(_identity(entry), entry)
         if held is not entry:
             _join(held, entry)
+    moved: set[int] = set()  # the open entries whose note a new one has
     for identity, entry in new.items():
         name = identity[0]
         if entry.reason == "clear" and name in said_no:
             entry.reason = _SAID_NO
-        entry.note = _note(entry, unanswered.get(name, []), stale.get(name, []))
+        taken = _taken(entry, unanswered.get(name, []))
+        before = [
+            old
+            for old in stale.get(name, [])
+            if old.charts.keys() & entry.charts.keys()
+        ]
+        entry.note = _joined([*(old.note for old in taken), _earlier(before)])
+        moved.update(map(id, taken))
+    kept += [
+        old
+        for olds in unanswered.values()
+        for old in olds
+        if old.note and id(old) not in moved
+    ]
     return sorted(kept + list(new.values()), key=_order)
 
 
@@ -519,26 +534,19 @@ def _renamed(entry: Entry, live: Mapping[str, LiveChart]) -> bool:
     )
 
 
-def _note(entry: Entry, unanswered: list[Entry], stale: list[Entry]) -> str | None:
-    """The note of the open entry showing the same songs. Without one, the
-    notes of the track's open entries sharing a chart or a song, and what was
-    answered before its songs changed. Both lists are the track's own."""
+def _taken(entry: Entry, unanswered: list[Entry]) -> list[Entry]:
+    """The track's open entries that ``entry`` takes the place of: the one
+    showing the same songs, else those sharing a chart or a song."""
     shown = _shown(entry)
-    same = [old for old in unanswered if _shown(old) == shown]
-    if any(old.note for old in same):
-        return _joined(old.note for old in same)
+    if same := [old for old in unanswered if _shown(old) == shown]:
+        return same
     songs = {song for _, song in shown}
-    notes = [
-        old.note
+    return [
+        old
         for old in unanswered
-        if not same
-        and (
-            old.charts.keys() & entry.charts.keys()
-            or songs & {song for _, song in _shown(old)}
-        )
+        if old.charts.keys() & entry.charts.keys()
+        or songs & {song for _, song in _shown(old)}
     ]
-    before = [old for old in stale if old.charts.keys() & entry.charts.keys()]
-    return _joined([*notes, _earlier(before)])
 
 
 def _joined(notes: Iterable[str | None]) -> str | None:

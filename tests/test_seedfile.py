@@ -222,7 +222,7 @@ def test_written_order_does_not_depend_on_the_given_one(tmp_path):
 
 
 def test_unanswered_entry_is_regenerated_or_dropped():
-    old = [_entry(), _entry(title="Gone", note="looked")]
+    old = [_entry(), _entry(title="Gone")]
     candidate = _candidate({"top40": ["7"]}, "artist differs")
 
     (entry,) = update(old, [candidate], EMPTY, _live(top40=TOP40))
@@ -460,9 +460,9 @@ def test_a_note_follows_an_added_chart():
     live = _live(top40=TOP40, top100=[("3", "PM Act", "Tune")])
     old = [_entry(note="in doubt"), _entry(title="Flip", note="other track")]
 
-    (entry,) = _twice(live, old, _candidate({"top40": ["7"], "top100": ["3"]}))
+    other, entry = _twice(live, old, _candidate({"top40": ["7"], "top100": ["3"]}))
 
-    assert entry.note == "in doubt"
+    assert (other.note, entry.note) == ("other track", "in doubt")
 
 
 def test_a_note_follows_a_respelled_song():
@@ -472,6 +472,41 @@ def test_a_note_follows_a_respelled_song():
     (entry,) = _twice(live, old, _candidate({"top40": ["7"]}))
 
     assert entry.note == "in doubt"
+
+
+def test_a_noted_entry_outlasts_its_candidate():
+    live = _live(top40=TOP40)
+    noted = _entry(reason="clear", note="looked up")
+    other = _entry(title="Other")
+
+    (kept,) = update([noted, other], [], EMPTY, live)
+
+    assert kept is noted
+    assert kept == _entry(reason="clear", note="looked up")
+    # Back again, it is one entry.
+    back = update([kept], [_candidate({"top40": ["7"]})], EMPTY, live)
+    assert back == [_entry(note="looked up")]
+
+
+def test_a_noted_entry_whose_note_moved_on_does_not_stay():
+    live = _live(top40=TOP40, top100=[("3", "PM Act", "Tune")])
+    noted = _entry(note="looked up")
+    (entry,) = update(
+        [noted], [_candidate({"top40": ["7"], "top100": ["3"]})], EMPTY, live
+    )
+    assert entry.note == "looked up" and len(entry.charts) == 2
+
+
+def test_a_note_no_new_entry_takes_stays():
+    """The candidate's songs are all answered for, or are others altogether."""
+    live = _live(top40=TOP40, top100=[("3", "Else", "Where")])
+    answered, noted = _entry(answer=False), _entry(note="looked up")
+    entries = update([answered, noted], [_candidate({"top40": ["7"]})], EMPTY, live)
+    assert sorted(entries, key=repr) == sorted([answered, noted], key=repr)
+
+    entries = update([noted], [_candidate({"top100": ["3"]})], EMPTY, live)
+    assert [e.note for e in entries if e.charts == noted.charts] == ["looked up"]
+    assert len(entries) == 2
 
 
 def test_notes_are_joined_without_repeats():

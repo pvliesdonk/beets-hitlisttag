@@ -46,13 +46,14 @@ from .curate import CurationError
 from .dataset import DatasetError, HitlistData, read_dataset
 from .generate import RunReport, build_chart, merge_charts, one_per_edition
 from .ingest import DiscoveryError, discover_ingestors
-from .lookup import SongLookupIndex
+from .lookup import SongLookupIndex, match_key
 from .seed import Scan, Track, scan, tag_positions
 from .seedfile import (
     Entry,
     SeedFileError,
     placed_songs,
     read_entries,
+    rebind,
     update,
     write_entries,
 )
@@ -104,6 +105,7 @@ class _Seeding:
     found: Scan  # with the catalog as it was
     catalog: Catalog
     entries: list[Entry]  # marked as if ``catalog`` were written
+    settling: list[Entry]  # open ones that go once ``catalog`` is written
     placed: list[Placement]
     waiting: list[Waiting]
     settled: bool  # another run would find nothing more to place
@@ -137,6 +139,8 @@ def _propose_seeding(
     }
     states = {id(state.link): state for state in report.all()}
     first: Scan | None = None
+    asked: list[Entry] = []
+    entries = _marked_by(entries, catalog, live)
     # By entry: a later round may have to place one again.
     placed: dict[tuple, Placement] = {}
     for _ in range(_SEED_ROUNDS):
@@ -152,9 +156,24 @@ def _propose_seeding(
         )
         index = CatalogIndex(raw, catalog, placements, names, bound)
         found = scan(tracks, live, index, hitlists, variants)
-        first = first or found
+        if first is None:
+            # A run that stopped before it marked the file left these.
+            entries = _mark_open(entries, catalog, live, index, variants)
+        before = entries
         entries = update(entries, found.candidates, catalog, live)
-        proposal = propose(catalog, datasets, entries, tracks, variants, quiet, report)
+        # Kept for its note alone: no track asks for it now.
+        idle = {id(e) for e in before if _is_open(e)} & {id(e) for e in entries}
+        noted = [e for e in entries if id(e) in idle]
+        entries = _mark_open(
+            [e for e in entries if id(e) not in idle], catalog, live, index, variants
+        )
+        noted = _mark_open(noted, catalog, live, index, variants)
+        asking = entries + [e for e in noted if not _is_open(e)]
+        entries = entries + noted
+        if first is None:
+            first = found
+            asked = [e for e in entries if _is_open(e)]
+        proposal = propose(catalog, datasets, asking, tracks, variants, quiet, report)
         for one in proposal.placed:
             one.entry.placed = one.song  # keeps the entry in the next round
             key = (one.artist, one.title, str(sorted(one.entry.charts.items())))
@@ -165,9 +184,59 @@ def _propose_seeding(
             break
     for one in proposal.waiting:
         one.entry.reason = one.reason
+    shown = set().union(*map(_songs_shown, entries))
+    settling = [replace(e, placed=None) for e in asked if _songs_shown(e) - shown]
     return _Seeding(
-        first, catalog, entries, list(placed.values()), proposal.waiting, settled
+        first,
+        catalog,
+        entries,
+        settling,
+        list(placed.values()),
+        proposal.waiting,
+        settled,
     )
+
+
+def _songs_shown(entry: Entry) -> set[tuple[str, ...]]:
+    """Each raw song an entry asks about, with the track's name."""
+    name = (match_key(entry.artist), match_key(entry.title))
+    return {
+        (*name, chart, raw) for chart, songs in entry.charts.items() for raw, _ in songs
+    }
+
+
+def _is_open(entry: Entry) -> bool:
+    return entry.answer is None and entry.placed is None
+
+
+def _mark_open(
+    entries: list[Entry],
+    catalog: Catalog,
+    live: dict[str, LiveChart],
+    index: CatalogIndex,
+    variants: str,
+) -> list[Entry]:
+    """The entries, with a mark on the open ones that ``catalog`` carries out
+    already: it links their songs, and their track gets those."""
+    songs = iter(placed_songs([e for e in entries if _is_open(e)], catalog, live))
+
+    def gets(entry: Entry) -> bool:
+        found = resolve(index, entry.artist, entry.title, variants).placements
+        # A chart without data can't say; the link does.
+        there = {c: shown for c, shown in entry.charts.items() if c in live}
+        todays = rebind(replace(entry, charts=there), live) or {}
+        return all(
+            at in [(p.axes, p.position) for p in found.get(chart, [])]
+            for chart, raws in todays.items()
+            for raw in raws
+            for at in live[chart].placements[raw]
+        )
+
+    out = []
+    for entry in entries:
+        song = next(songs) if _is_open(entry) else None
+        out.append(replace(entry, placed=song) if song and gets(entry) else entry)
+    return out
 
 
 def _marked_by(
@@ -227,6 +296,14 @@ def _seed_lines(seeding: _Seeding, unreadable: list[str], file: Path) -> list[st
     if not seeding.settled:
         lines.append("  more may be placed by running this again")
     return lines
+
+
+def _content(file: Path) -> bytes | None:
+    """The file's bytes, or None where there is nothing to read."""
+    try:
+        return file.read_bytes()
+    except OSError:
+        return None
 
 
 class ChartListType(types.Type[ChartList, None]):
@@ -958,8 +1035,11 @@ class HitlistTag(BeetsPlugin):
                 songs.append(candidate.song)
         return raws, songs
 
-    def _apply(self, change, report, path, yes, declined="nothing written") -> bool:
-        """Show the change, ask, and write it; whether it was written."""
+    def _apply(
+        self, change, report, path, yes, declined="nothing written", ready=None
+    ) -> bool:
+        """Show the change, ask, and write it; whether it was written. ``ready``
+        is called after the prompt and may raise to stop the write."""
         lines = list(change.lines)
         for state in report.with_state("rebound"):
             lines.append(
@@ -978,6 +1058,8 @@ class HitlistTag(BeetsPlugin):
         if not yes and not ui.input_yn("Apply? (y/n)", require=True):
             ui.print_(declined)
             return False
+        if ready is not None:
+            ready()
         try:
             write_catalog_file(change.catalog, path, self._log)
         except CatalogError as err:
@@ -1004,6 +1086,16 @@ class HitlistTag(BeetsPlugin):
                 f"hitlisttag: no chart data found under {path.parent}; "
                 "check dataset_dir and the dataset files' chart names"
             )
+        held = _content(file)
+
+        def unchanged() -> None:
+            """A person may save FILE at any moment; their text comes first."""
+            if _content(file) != held:
+                raise ui.UserError(
+                    f"hitlisttag: {file} changed while the command ran, so nothing "
+                    f"more is written; run the command again"
+                )
+
         try:
             entries = read_entries(file)
         except SeedFileError as err:
@@ -1037,12 +1129,23 @@ class HitlistTag(BeetsPlugin):
             _seed_lines(seeding, unreadable, file),
             seeding.catalog.songs != catalog.songs,
         )
+        # Until the catalog is written, what it would settle is still a question.
+        asking = _marked_by(seeding.entries, catalog, live) + seeding.settling
+        unchanged()
         try:
-            write_entries(file, _marked_by(seeding.entries, catalog, live))
+            write_entries(file, asking)
         except SeedFileError as err:
             raise ui.UserError(f"hitlisttag: {err}") from err
-        if not self._apply(change, report, path, yes, "the catalog is unchanged"):
+        held = _content(file)
+        if not self._apply(
+            change, report, path, yes, "the catalog is unchanged", unchanged
+        ):
             return
+        if _content(file) != held:
+            raise ui.UserError(
+                f"hitlisttag: the catalog is written, but {file} changed meanwhile, "
+                f"so it isn't marked; run the command again to mark it"
+            )
         try:
             write_entries(file, _marked_by(seeding.entries, seeding.catalog, live))
         except SeedFileError as err:
