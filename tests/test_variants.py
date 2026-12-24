@@ -85,6 +85,11 @@ def test_no_suffix(title):
         "single A side",
         "LP version",
         "digitally remastered",
+        "2012 Remaster",
+        "albumversie",
+        "singleversie",
+        "radioversie",
+        "studioversie",
     ],
 )
 def test_same_recording(suffix):
@@ -113,6 +118,11 @@ def test_same_recording(suffix):
         "mix",
         "A side",
         "",
+        '12" remaster',
+        "12″ remaster",
+        "club remaster",
+        "club remastered 2001",
+        "live albumversie",
     ],
 )
 def test_different_version(suffix):

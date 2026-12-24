@@ -26,12 +26,12 @@ _SUFFIX = re.compile(
 
 _DIFFERENT = frozenset(
     "live unplugged remix acoustic akoestisch demo karaoke instrumental "
-    "instrumentaal dub cover extended remixed rerecorded".split()
+    "instrumentaal dub cover extended remixed rerecorded 12 club".split()
 )
 _DIFFERENT_PAIRS = ("re recorded", "re mix", "re mixed")  # hyphenated spellings
 _SAME = frozenset(
     "radio single album lp original studio mono stereo edit mix version versie "
-    "a side 7 inch".split()
+    "albumversie singleversie radioversie studioversie a side 7 inch".split()
 )
 _WEAK = frozenset({"version", "versie", "mix", "a", "side"})  # say nothing alone
 _MIX_WITH = frozenset({"original", "radio", "single", "album", "mono", "stereo"})
