@@ -546,16 +546,19 @@ which suffixes may be dropped:
 
 The same recording means radio edits, single and album versions, 7", mono
 and stereo, and remasters: `(radio edit)`, `- Single Version`, `(album
-version)`, `(7" version)`, `(mono)`, `[Remastered 1997]`. Remixes, live and
-acoustic takes, extended, 12" and club versions are not: `(remix)`,
-`(live)`, `(acoustic)`, `(extended version)`, `(12" version)`, `(club
-mix)`, `(club version remaster)`. So under the default such a track doesn't
-get the original's history, even if it's the only copy you have. A suffix
-the plugin doesn't recognise, such as `(video edit)`, doesn't match either;
-if that leaves the track unmatched and the shortened title charted, the
-report says so. A remaster is the exception: other words beside it don't
-count against it (`(2015 Paisley Park remaster)`), unless they point to
-another version.
+version)`, `(7" version)`, `(mono)`, `[Remastered 1997]`, and Dutch
+one-word forms such as `(albumversie)`. Remixes, live and acoustic takes,
+extended, 12" and club versions are not: `(remix)`, `(live)`, `(acoustic)`,
+`(extended version)`, `(12" version)`, `(club mix)`, `(club version
+remaster)`. So under the default such a track doesn't get the original's
+history, even if it's the only copy you have. A suffix the plugin doesn't
+recognise, such as `(video edit)`, doesn't match either; if that leaves the
+track unmatched and the shortened title charted, the report says so. A
+remaster is the exception: beside "remaster", other words don't matter
+(`(2015 Paisley Park remaster)`), unless one names another version
+(`remix`, `live`, `12"`, `club` and the like, as in `(club remaster)`), or
+`version`, `edit` or `mix` stands next to a word the plugin doesn't
+recognise, as in `(Japanese version remaster)`.
 
 Tracks with no unambiguous match get no generated data — they are
 reported, never guessed at. The end-of-run report counts generated
