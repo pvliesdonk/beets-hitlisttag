@@ -697,21 +697,22 @@ def _blamed(
     changed: dict[str, _Group],
 ) -> list[_Request]:
     """The requests behind what a track gains or loses: those on the changed
-    catalog songs that link a raw song of a name the track goes by, its own or
-    one of the catalog song it resolves to. That is that catalog song itself,
-    or one whose raw song is no longer found by its name."""
-    keys = {alias.key() for alias in titles}
-    for alias in titles:
-        sid = index.lookup(alias.artist, alias.title).catalog_song
-        if sid is not None:
+    catalog songs its titles resolve to. Else its own song or raw song is the
+    same, and what changed is a raw song of a name it goes by: linked by a
+    catalog song, that one is no longer found by its name."""
+    found = {index.lookup(alias.artist, alias.title).catalog_song for alias in titles}
+    songs = found & changed.keys()
+    if not songs:
+        keys = {alias.key() for alias in titles}
+        for sid in found - {None}:
             song = proposed.songs[sid]
             keys.add(Alias(song.artist, song.title).key())
             keys.update(known.key() for known in (*song.aliases, *song.links))
-    songs = {
-        sid
-        for sid in changed
-        if any(link.key() in keys for link in proposed.songs[sid].links)
-    }
+        songs = {
+            sid
+            for sid in changed
+            if any(link.key() in keys for link in proposed.songs[sid].links)
+        }
     # A track's lookups depend on nothing else, so there is always one to blame.
     # Were that wrong, no placement is better than a loss.
     return [

@@ -1151,3 +1151,23 @@ def test_no_track_loses_a_position_to_a_better_one():
     result = _seed(datasets, tracks, answers={ALPHA: BOTH})
 
     assert _waiting(result) == {ALPHA: LOSES}
+
+
+def test_a_song_named_like_the_costly_one_is_not_blamed():
+    """Song 9 is displayed as a raw song that another placement links."""
+    datasets = [
+        _chart("top40", ("3", "PM Act", "Tune"), ("4", "P.M. Act", "Tune")),
+        _chart("top100", ("5", "PM Act", "Tune"), ("1", "Shown", "Name 9")),
+    ]
+    catalog = _catalog(datasets, ("9", [], [("top100", "5")]))
+    other = ("Shown feat. X", "Name 9")
+    tracks = [
+        _track(*TUNE, top100=5),
+        _track("PM Act", "Tune", top100=5),
+        _track(*other, top100=1),
+    ]
+
+    result = _seed(datasets, tracks, catalog)
+
+    assert _waiting(result) == {TUNE: LOSES}
+    assert _placed(result) == [other]
