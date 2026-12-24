@@ -36,19 +36,38 @@ _REMASTER = frozenset({"remaster", "remastered"})
 _YEAR = re.compile(r"(19|20)\d\d")
 
 
+def _balanced(text: str) -> bool:
+    """Whether every "(" and "[" in text is closed, and nothing closes early."""
+    depth = {"(": 0, "[": 0}
+    closer = {")": "(", "]": "["}
+    for char in text:
+        if char in depth:
+            depth[char] += 1
+        elif char in closer:
+            depth[closer[char]] -= 1
+            if depth[closer[char]] < 0:
+                return False
+    return not any(depth.values())
+
+
 def split_suffix(title: str) -> tuple[str, str] | None:
     """Return the title without its last suffix, and the suffix's text.
 
     The suffix is a trailing "(…)", "[…]" or "- …" part. None when the title
-    has no suffix, or when what remains has no matching key of its own.
+    has no suffix, or when what remains has no matching key of its own. A
+    dash suffix with unbalanced brackets is not a suffix: the dash sits
+    inside a bracket.
     """
     found = _SUFFIX.match(title)
     if found is None:
         return None
     if found.group(1) is not None:
-        base, suffix = found.group(1), found.group(2) or found.group(3)
+        base = found.group(1)
+        suffix = found.group(2) if found.group(2) is not None else found.group(3)
     else:
         base, suffix = found.group(4), found.group(5)
+        if not (_balanced(base) and _balanced(suffix)):
+            return None
     if not match_key(base):
         return None
     return base, suffix

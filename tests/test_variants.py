@@ -15,6 +15,9 @@ from beetsplug.hitlisttag.variants import same_recording, shorter_titles, split_
         ("Ego - Radio Edit", ("Ego", "Radio Edit")),
         ("Ego – Radio Edit", ("Ego", "Radio Edit")),
         ("Song (Bumaye) (radio edit)", ("Song (Bumaye)", "radio edit")),
+        ("Song ()", ("Song", "")),
+        ("Song []", ("Song", "")),
+        ("Song — Edit", ("Song", "Edit")),
     ],
 )
 def test_split_suffix(title, expected):
@@ -33,6 +36,8 @@ def test_split_suffix(title, expected):
         "Twenty-One",
         "(Sittin' On) The Dock of the Bay",
         "",
+        "Song (a - b (c))",
+        "Song (x - Edit (mono))",
     ],
 )
 def test_no_suffix(title):
@@ -59,6 +64,7 @@ def test_no_suffix(title):
         "7″ edit",
         "single A side",
         "LP version",
+        "digitally remastered",
     ],
 )
 def test_same_recording(suffix):
@@ -99,3 +105,11 @@ def test_shorter_titles():
     assert list(shorter_titles(t, "recording")) == ["Song (Bumaye)"]
     assert list(shorter_titles(t, "loose")) == ["Song (Bumaye)", "Song"]
     assert list(shorter_titles("Song (radio edit) (live)", "recording")) == []
+
+
+def test_shorter_titles_empty_brackets():
+    assert list(shorter_titles("Song ()", "recording")) == []
+
+
+def test_shorter_titles_nested_dash():
+    assert list(shorter_titles("Song (x - Edit (mono))", "loose")) == []
