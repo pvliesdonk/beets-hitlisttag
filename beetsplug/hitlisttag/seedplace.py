@@ -707,7 +707,8 @@ def _blamed(
         for sid in found - {None}:
             song = proposed.songs[sid]
             keys.add(Alias(song.artist, song.title).key())
-            keys.update(known.key() for known in (*song.aliases, *song.links))
+            # Its aliases need no look: a raw song of that name is its own.
+            keys.update(link.key() for link in song.links)
         songs = {
             sid
             for sid in changed

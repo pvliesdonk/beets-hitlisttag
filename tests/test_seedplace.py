@@ -1171,3 +1171,23 @@ def test_a_song_named_like_the_costly_one_is_not_blamed():
 
     assert _waiting(result) == {TUNE: LOSES}
     assert _placed(result) == [other]
+
+
+def test_loss_of_a_name_only_a_broken_link_records_is_blamed():
+    """Song 9 finds raw song 1 by the name of a link that lost its own."""
+    old = [
+        _chart("top40", ("1", "Shown", "Thing"), ("3", "QR Act", "Song")),
+        _chart("top100", ("8", "Shown", "Thing")),
+    ]
+    catalog = _catalog(old, ("9", [("Own", "Spelling")], [("top100", "8")]))
+    datasets = [old[0], _chart("top100", ("5", "Else", "Nothing"))]
+    tracks = [
+        _track("Own", "Spelling"),
+        _track("Shown feat. X", "Thing", top40=1),
+        _track("Q.R. Act", "Song", top40=3),
+    ]
+
+    result = _seed(datasets, tracks, catalog)
+
+    assert _waiting(result) == {("Shown feat. X", "Thing"): LOSES}
+    assert _placed(result) == [("Q.R. Act", "Song")]
