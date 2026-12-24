@@ -193,6 +193,15 @@ def _split_names():
     return [_chart("top100", "Levels (radio edit)"), _chart("top40", "Levels")]
 
 
+def _implicit_pair():
+    """Two catalog songs linking raw songs both named "Levels"."""
+    return (
+        [_chart("top40", "Levels"), _chart("top100", "Levels")],
+        _song("1", "Levels", _link("top40", "1", "Levels")),
+        _song("2", "Levels", _link("top100", "1", "Levels")),
+    )
+
+
 class TestResolve:
     def test_exact_wins(self):
         result = _resolve([_chart("top40", "Levels", "Levels (radio edit)")])
@@ -317,7 +326,8 @@ class TestResolve:
         assert result.conflict == Conflict("1", "2", ["top40"])
 
     def test_another_catalog_song_stops_the_search(self):
-        # Nothing is lost to song 2, but the still shorter title isn't tried.
+        # Song 2's own title loses nothing, but the still shorter one isn't
+        # filled either, and that is reported.
         result = _resolve(
             [
                 _chart("top100", "Song (Bumaye) (radio edit)"),
@@ -335,17 +345,63 @@ class TestResolve:
             variants="loose",
         )
         assert result.placements == {"top100": _at("top100", 1)}
-        assert result.conflict is None
+        assert result.conflict == Conflict("1", "2", ["top40"])
+
+    @pytest.mark.parametrize(
+        ("chart", "lost"),
+        [("top100", ["top40"]), ("top2000", ["top2000", "top40"])],
+    )
+    def test_conflict_names_every_chart_the_stop_gives_up(self, chart, lost):
+        full, mono = "Song (mono) (radio edit)", "Song (mono)"
+        if chart == "top100":
+            datasets, mono_id = [_chart("top100", full, mono)], "2"
+        else:
+            datasets, mono_id = [_chart("top100", full), _chart(chart, mono)], "1"
+        result = _resolve(
+            [*datasets, _chart("top40", "Song")],
+            _song("1", full, _link("top100", "1", full)),
+            _song("2", mono, _link(chart, mono_id, mono)),
+            title=full,
+        )
+        assert result.placements == {"top100": _at("top100", 1)}
+        assert result.conflict == Conflict("1", "2", lost)
+
+    def test_conflict_leaves_out_a_chart_a_nearer_title_holds_back(self):
+        # Song 2 holds top40 back as dangling, so the plain "Song" listed there
+        # would not have filled it either.
+        full, mono = "Song (mono) (radio edit)", "Song (mono)"
+        result = _resolve(
+            [_chart("top100", full), _chart("top2000", mono), _chart("top40", "Song")],
+            _song("1", full, _link("top100", "1", full)),
+            _song(
+                "2",
+                mono,
+                _link("top2000", "1", mono),
+                _link("top40", "99", "Gone"),
+            ),
+            title=full,
+        )
+        assert result.conflict == Conflict("1", "2", ["top2000"])
 
     def test_claimed_raw_song_never_fills(self):
-        result = _resolve(
-            [_chart("top40", "Levels"), _chart("top100", "Levels")],
-            _song("1", "Levels", _link("top40", "1", "Levels")),
-            _song("2", "Levels", _link("top100", "1", "Levels")),
-        )
-        assert result.is_miss
+        # "Levels" belongs to both songs, so to neither: ambiguous, not gone.
+        result = _resolve(*_implicit_pair())
+        assert result.ambiguous_charts == {"top40", "top100"}
         assert result.placements == {}
+        assert not result.is_miss
         assert result.suggestion is None
+
+    def test_claimed_raw_song_is_still_suggested(self):
+        result = _resolve(*_implicit_pair(), title="Levels (live)")
+        assert result.is_miss
+        assert result.suggestion == "Levels"
+
+    def test_claimed_and_unclaimed_match_is_ambiguous(self):
+        datasets, *songs = _implicit_pair()
+        datasets[0] = _chart("top40", "Levels", "Levels!")
+        result = _resolve(datasets, *songs)
+        assert result.ambiguous_charts == {"top40", "top100"}
+        assert result.placements == {}
 
     def test_ambiguous_chart_is_decided(self):
         data = _chart("top40", "Levels (radio edit)", "Levels [Radio Edit]", "Levels")
@@ -364,12 +420,13 @@ class TestResolve:
         assert live.is_miss
         assert live.suggestion == "Levels"
 
-    def test_shorter_title_leaves_a_filled_chart_alone(self):
-        exact = [_chart("top40", "Levels (radio edit)")]
+    def test_a_dangling_shorter_title_leaves_a_filled_chart_alone(self):
         song = _song("1", "Levels", _link("top40", "99", "Gone"), alias="Levels")
-        result = _resolve(exact, song)
+        result = _resolve([_chart("top40", "Levels (radio edit)")], song)
         assert result.placements == {"top40": _at("top40", 1)}
         assert result.unbound_charts == set()
+
+    def test_an_ambiguous_shorter_title_leaves_a_filled_chart_alone(self):
         data = _chart("top40", "Levels (radio edit)", "Levels", "Levels!")
         result = _resolve([data])
         assert result.placements == {"top40": _at("top40", 1)}

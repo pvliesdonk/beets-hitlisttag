@@ -1343,7 +1343,7 @@ class TestResolve:
         assert index.lookup("Scorpions", "Hello Josephine").catalog_song is None
         assert index.lookup("Nobody", "Nothing").catalog_song is None
 
-    def test_unclaimed_skips_linked_raw_songs(self):
+    def test_unclaimed_leaves_linked_raw_songs_ambiguous(self):
         songs = {
             "1": CatalogSong(
                 "1",
@@ -1363,7 +1363,7 @@ class TestResolve:
         assert set(plain.placements) == {"top40", "top2000"}
         unclaimed = index.lookup("Nena", "99 Luftballons", unclaimed=True)
         assert unclaimed.placements == {}
-        assert unclaimed.ambiguous_charts == set()
+        assert unclaimed.ambiguous_charts == {"top40", "top2000"}
 
 
 class TestFallback:

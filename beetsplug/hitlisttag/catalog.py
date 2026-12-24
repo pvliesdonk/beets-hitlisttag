@@ -666,8 +666,9 @@ class CatalogIndex:
     songs any catalog song links; several distinct raw songs matching in one
     chart make that chart ambiguous.
 
-    An ``unclaimed`` lookup that reaches the raw lookup skips the raw songs any
-    catalog song links.
+    An ``unclaimed`` lookup that reaches the raw lookup never gives the
+    placements of a raw song a catalog song links; a chart where one matches is
+    ambiguous.
     """
 
     def __init__(
@@ -763,18 +764,15 @@ class CatalogIndex:
         )
 
     def _unclaimed_lookup(self, key: tuple[str, str]) -> LookupResult:
-        """The raw lookup over the raw songs no catalog song links."""
+        """The raw lookup, except that a chart where a matching raw song is
+        linked by a catalog song is ambiguous: it gives nothing, but is named."""
         placements: dict[str, list[Placement]] = {}
         ambiguous: set[str] = set()
         for chart, songs in self._raw.songs_for(key).items():
-            free = [
-                chart_placements
-                for raw_id, chart_placements in songs.items()
-                if (chart, raw_id) not in self._claimed
-            ]
-            if len(free) == 1:
-                placements[chart] = free[0]
-            elif free:
+            claimed = any((chart, raw_id) in self._claimed for raw_id in songs)
+            if len(songs) == 1 and not claimed:
+                (placements[chart],) = songs.values()
+            else:
                 ambiguous.add(chart)
         return LookupResult(
             normalized=key, placements=placements, ambiguous_charts=ambiguous

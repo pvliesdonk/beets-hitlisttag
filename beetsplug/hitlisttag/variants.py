@@ -116,10 +116,10 @@ def shorter_titles(title: str, variants: str) -> Iterator[str]:
 
 @dataclass(frozen=True)
 class Conflict:
-    """The full and a shorter title belong to different catalog songs."""
+    """The titles of a track belong to different catalog songs."""
 
-    owner: str  # catalog song id the full title resolved to
-    other: str  # the shorter title's
+    owner: str  # catalog song id of the first title that resolved to one
+    other: str  # the first shorter title's that differs
     charts: list[str]  # sorted; charts left unresolved because of it
 
 
@@ -145,7 +145,8 @@ def resolve(index: CatalogIndex, artist: str, title: str, variants: str) -> Reso
     from shorter titles, nearest first, as far as ``variants`` allows.
 
     A shorter title belonging to another catalog song than the track's ends the
-    search: the two may be separate on purpose.
+    filling: the two may be separate on purpose. The charts that this title and
+    the still shorter ones would have filled are reported as the conflict.
     """
     full = index.lookup(artist, title)
     if full.unnormalizable:
@@ -153,17 +154,27 @@ def resolve(index: CatalogIndex, artist: str, title: str, variants: str) -> Reso
     result = Resolution()
     _fill(result, full, None)
     owner = full.catalog_song
+    other: str | None = None
+    # Past another catalog song, what filling would have gone on to decide.
+    withheld = Resolution()
     for shorter in shorter_titles(title, variants):
         found = index.lookup(artist, shorter, unclaimed=True)
-        other = found.catalog_song
-        if owner is not None and other is not None and other != owner:
-            # A chart the other song holds back as dangling is not lost here.
-            lost = set(found.placements) - found.unbound_charts - _decided(result)
-            if lost:
-                result.conflict = Conflict(owner, other, sorted(lost))
-            break
-        owner = owner or other
-        _fill(result, found, shorter)
+        if other is None:
+            song = found.catalog_song
+            if owner is None or song is None or song == owner:
+                owner = owner or song
+                _fill(result, found, shorter)
+                continue
+            other = song
+            withheld = Resolution(
+                placements=dict(result.placements),
+                ambiguous_charts=set(result.ambiguous_charts),
+                unbound_charts=set(result.unbound_charts),
+            )
+        _fill(withheld, found, shorter)
+    lost = sorted(set(withheld.placements) - set(result.placements))
+    if lost:
+        result.conflict = Conflict(owner, other, lost)
     if result.is_miss:
         result.suggestion = _charted(index, artist, title)
     return result
