@@ -786,8 +786,11 @@ class TestCatalog:
     ):
         helper, plugin, dataset_dir = env
         _merged_song(dataset_dir)
-        _add_file_item(helper, artist="Artist A", title="Song A")
+        item = _add_file_item(helper, artist="Artist A", title="Song A")
         plugin.generate(helper.lib, _opts(), [])
+        charts = _charts_by_name(item)
+        assert charts["top40"]["positions"] == {"2023": {"1": 2, "2": 5}}
+        assert charts["top2000"]["positions"] == {"2023": 4}
         capsys.readouterr()
         writes: list[str] = []
         monkeypatch.setattr(Item, "try_write", lambda self, *a, **k: writes.append(1))
@@ -822,7 +825,9 @@ class TestCatalog:
 
         plugin.generate(helper.lib, _opts(), [])
 
-        assert "without a version suffix" not in capsys.readouterr().out
+        out = capsys.readouterr().out
+        assert "Files that could not be written:" in out
+        assert "without a version suffix" not in out
 
     def test_shortened_match_is_logged_with_the_title_used(self, env, caplog):
         helper, plugin, dataset_dir = env
@@ -923,9 +928,7 @@ class TestCatalog:
         plugin.generate(helper.lib, _opts(), [])
 
         charts = _charts_by_name(item)
-        assert json.dumps(charts["top40"], sort_keys=True) == json.dumps(
-            before, sort_keys=True
-        )
+        assert json.dumps(charts["top40"]) == json.dumps(before)
         assert charts["top2000"]["positions"] == {"2022": 1, "2023": 3}
         lines = capsys.readouterr().out.splitlines()
         heading = next(i for i, line in enumerate(lines) if line.startswith(_RELINK))
