@@ -5,12 +5,47 @@ from __future__ import annotations
 import pytest
 
 from beetsplug.hitlisttag.charts import Chart, ChartList
-from beetsplug.hitlisttag.generate import RunReport, build_chart, merge_charts
+from beetsplug.hitlisttag.generate import (
+    RunReport,
+    build_chart,
+    merge_charts,
+    one_per_edition,
+)
 from beetsplug.hitlisttag.lookup import Placement
 
 
 def _p(position: int, size: int, **axes: int) -> Placement:
     return Placement(axes=axes, position=position, size=size)
+
+
+class TestOnePerEdition:
+    def test_better_position_kept_and_flagged(self):
+        kept, clash = one_per_edition(
+            ["year"], [_p(5, 10, year=1990), _p(2, 10, year=1990)]
+        )
+        assert [p.position for p in kept] == [2]
+        assert clash
+        assert build_chart("top100", ["year"], kept).score == 9  # the year counts once
+
+    def test_same_position_counts_once_unflagged(self):
+        kept, clash = one_per_edition(
+            ["year"], [_p(2, 10, year=1990), _p(2, 10, year=1990)]
+        )
+        assert len(kept) == 1 and not clash
+
+    def test_sorted_by_edition(self):
+        weeks = [
+            _p(1, 40, year=1990, week=2),
+            _p(3, 40, week=9, year=1965),
+            _p(2, 40, year=1990, week=1),
+        ]
+        kept, clash = one_per_edition(["year", "week"], weeks)
+        assert [(p.axes["year"], p.axes["week"]) for p in kept] == [
+            (1965, 9),
+            (1990, 1),
+            (1990, 2),
+        ]
+        assert not clash
 
 
 class TestBuildChart:
@@ -114,6 +149,29 @@ class TestRunReport:
         assert "Unreadable files:" in lines
         assert "Files that could not be written:" in lines
         assert "Existing CHARTS tags that did not parse:" in lines
+
+
+class TestRunReportCatalogParts:
+    def test_catalog_parts(self):
+        report = RunReport(total=1, generated=1, shortened=2)
+        report.ambiguous.append(("X - Y - Z", ["top40"]))
+        report.relink.append(("A - B - C", ["top40"]))
+        report.conflicts.append(("D - E - F", "top40: @1 Avicii - Levels (radio edit)"))
+        report.clashes.append(("G - H - I", ["top40"]))
+        assert report.lines() == [
+            "Generated charts for 1 of 1 tracks.",
+            "Matched without a version suffix: 2.",
+            "Ambiguous tracks (no data generated for the listed charts):",
+            "  X - Y - Z [top40]",
+            "Tracks whose catalog song has a link to re-link; the listed charts "
+            "were left alone (see beet chartscatalog check):",
+            "  A - B - C [top40]",
+            "Tracks whose title and shortened title are different catalog songs "
+            "(beet chartscatalog merge joins them):",
+            "  D - E - F [top40: @1 Avicii - Levels (radio edit)]",
+            "Tracks with two positions in one edition (the better one was kept):",
+            "  G - H - I [top40]",
+        ]
 
 
 class TestRunReportUnchanged:
