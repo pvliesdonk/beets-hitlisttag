@@ -13,7 +13,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
-from itertools import combinations
+from itertools import chain, combinations, zip_longest
 
 from .catalog import (
     Alias,
@@ -184,6 +184,8 @@ def propose(
                 today,
                 by_rule,
             )
+            if not by_rule:
+                catalog = _retry(catalog, requests, library, today)
     placed: list[Placement] = []
     waiting: list[Waiting] = []
     for result in results:
@@ -405,10 +407,12 @@ def _place(
     library: _Library,
     today: dict[Name, _Held],
     by_rule: bool,
+    before: dict[Name, _Held] | None = None,
 ) -> Catalog:
     """``catalog`` with the requests that no track loses by and no answer rules
     out. The others get their reason to wait."""
-    before = library.resolved(catalog)[1]
+    if before is None:
+        before = library.resolved(catalog)[1]
     # Each round withdraws a request, so this ends.
     while True:
         groups = _groups(catalog, requests, library, by_rule)
@@ -424,6 +428,42 @@ def _place(
             return proposed
         for request in withdrawn:
             request.wait(reason)
+
+
+def _retry(
+    catalog: Catalog,
+    requests: list[_Request],
+    library: _Library,
+    today: dict[Name, _Held],
+) -> Catalog:
+    """``catalog`` with the waiting answers that only a neighbour's conflict held
+    up: those that fit by themselves and beside each other one that does."""
+    before = library.resolved(catalog)[1]
+
+    def fitting(trials: list[list[tuple[_Request, ...]]]) -> set[tuple]:
+        """Each trial with each of its requests that can be placed in it. What
+        has nothing in common is tried at once: one trial of every list."""
+        fit = set()
+        for batch in zip_longest(*trials):
+            tried = [(t, r, replace(r)) for t in batch if t for r in t]
+            copies = [copy for _, _, copy in tried]
+            _place(catalog, copies, library, today, False, before)
+            fit |= {(t, r) for t, r, copy in tried if copy.reason is None}
+        return fit
+
+    copies = {replace(r, reason=None, merge=[]): r for r in requests if r.reason}
+    near = _together(list(copies), _Touching(catalog, library))
+    fit = fitting([[(r,) for r in some] for some in near])
+    near = [[r for r in some if ((r,), r) in fit] for some in near]
+    pairs = [list(combinations(some, 2)) for some in near]
+    beside = fitting(pairs)
+    clashing = {r for pair in chain(*pairs) for r in pair if (pair, r) not in beside}
+    again = [r for r in chain(*near) if r not in clashing]
+    catalog = _place(catalog, again, library, today, False, before)
+    for request in again:
+        if request.reason is None:
+            copies[request].reason, copies[request].song = None, request.song
+    return catalog
 
 
 class _Touching:

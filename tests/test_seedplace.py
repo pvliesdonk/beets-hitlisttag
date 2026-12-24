@@ -97,6 +97,8 @@ def propose(catalog, datasets, entries, tracks, variants, log, **kwargs):
     """The real thing, checked for what holds of every proposal."""
     result = _propose(catalog, datasets, entries, tracks, variants, log, **kwargs)
     for placement in result.placed:
+        links = result.catalog.songs[placement.song.removeprefix("@")].links
+        assert {*placement.raws} <= {(link.chart, link.song) for link in links}
         after = _positions(datasets, result.catalog, placement, variants)
         for chart, tagged in _tagged(datasets, placement.raws).items():
             assert tagged <= after[chart], placement
@@ -1191,3 +1193,122 @@ def test_loss_of_a_name_only_a_broken_link_records_is_blamed():
 
     assert _waiting(result) == {("Shown feat. X", "Thing"): LOSES}
     assert _placed(result) == [("Q.R. Act", "Song")]
+
+
+@pytest.mark.parametrize("order", [1, -1])
+def test_a_costly_answer_does_not_hold_up_a_harmless_one(order):
+    """Both are about song 2, but only one takes a name from song 1."""
+    costly = ("PM Act", "Tune")
+    tracks = [
+        _track(*costly, top40=2),
+        _track("PM Act", "Tune (radio edit)"),
+        _track(*ALPHA, top40=2),
+    ][::order]
+
+    result = _seed(OWN, tracks, answers={costly: True, ALPHA: True})
+
+    assert _placed(result) == [ALPHA]
+    assert _waiting(result) == {costly: LOSES}
+
+
+@pytest.mark.parametrize("order", [1, -1])
+@pytest.mark.parametrize("linked", [[], ["1", "2"]])
+def test_a_meeting_of_answers_does_not_hold_up_a_bystander(linked, order):
+    """Gamma and Beta would bring songs 1 and 2 together; Alpha only shares
+    song 1 with Gamma."""
+    datasets = [*TWO_NAMES, _chart("top100", ("3", "Cc", "Zz"))]
+    catalog = _catalog(datasets, *((sid, [], [("top40", sid)]) for sid in linked))
+    gamma = ("Gamma", "Three")
+    tracks = [
+        _track(*ALPHA, top40=1),
+        _track(*gamma, top40=1, top100=3),
+        _track(*BETA, top40=2, top100=3),
+    ][::order]
+    entries = _entries(
+        datasets, tracks, catalog, answers=dict.fromkeys([ALPHA, BETA, gamma], True)
+    )
+
+    result = propose(catalog, datasets, entries[::order], tracks, "recording", log)
+
+    assert _placed(result) == [ALPHA]
+    assert _waiting(result) == {BETA: JOINS, gamma: JOINS}
+
+
+@pytest.mark.parametrize("order", [1, -1])
+def test_answers_that_only_together_cost_a_track_both_wait(order):
+    """Each is fine alone. Together they give one catalog song two names that
+    fit different raw songs, which costs a third track its place."""
+    datasets = [
+        _chart("top40", ("1", "Cc", "Zz")),
+        _chart("top100", ("3", *ALPHA), ("4", *BETA)),
+    ]
+    tracks = [_track(*ALPHA, top40=1), _track(*BETA, top40=1)][::order]
+    gamma = _track("Gamma", "Three", top40=1)
+    tracks.append(gamma)
+    answers = dict.fromkeys([ALPHA, BETA, ("Gamma", "Three")], True)
+    entries = _entries(datasets, tracks, answers=answers)
+
+    result = propose(EMPTY, datasets, entries[::order], tracks, "recording", log)
+
+    assert _placed(result) == [("Gamma", "Three")]
+    assert _waiting(result) == {ALPHA: LOSES, BETA: LOSES}
+
+
+# An answer that costs the untagged edition its song, and so takes the answers
+# on song 3 with it.
+COSTLY = ("PM Act", "Tune")
+COSTING = _chart("top100", ("3", "Cc", "Zz"), ("4", *COSTLY), ("5", "Dd", "Ww"))
+COST = [_track(*COSTLY, top100=3), _track("PM Act", "Tune (radio edit)")]
+
+
+def test_answers_held_up_for_different_reasons_are_told_apart():
+    datasets = [*TWO_NAMES, COSTING]
+    gamma, harmless = ("Gamma", "Three"), ("Harmless", "Four")
+    tracks = [
+        *COST,
+        _track(*harmless, top100=3),
+        _track(*ALPHA, top40=1),
+        _track(*gamma, top40=1, top100=5),
+        _track(*BETA, top40=2, top100=5),
+    ]
+    names = [COSTLY, harmless, ALPHA, BETA, gamma]
+
+    result = _seed(datasets, tracks, answers=dict.fromkeys(names, True))
+
+    assert _placed(result) == [ALPHA, harmless]
+    assert _waiting(result) == {BETA: JOINS, gamma: JOINS, COSTLY: LOSES}
+
+
+def test_answers_that_only_three_together_conflict():
+    """Two by two they fit: Alpha meets the third only through Beta."""
+    datasets = [*TWO_NAMES, COSTING]
+    edition = ("Beta", "Two (radio edit)")
+    tracks = [
+        *COST,
+        _track(*ALPHA, top40=1, top100=3),
+        _track(*BETA, top100=3),
+        _track(*edition, top40=2),
+    ]
+    names = [COSTLY, ALPHA, BETA, edition]
+
+    result = _seed(datasets, tracks, answers=dict.fromkeys(names, True))
+
+    assert _placed(result) == [BETA]
+    assert _waiting(result) == {ALPHA: JOINS, edition: JOINS, COSTLY: LOSES}
+
+
+def test_the_answer_that_is_ruled_out_does_not_hold_up_the_other():
+    """Beta brings the song that Alpha's list left out, which is Alpha's
+    conflict alone."""
+    datasets = [*TWO_NAMES, COSTING]
+    tracks = [
+        *COST,
+        _track(*ALPHA, top40=1, top100=3),
+        _track(*BETA, top40=1, top100=3),
+    ]
+    answers = {COSTLY: True, ALPHA: [("top40", "1")], BETA: True}
+
+    result = _seed(datasets, tracks, answers=answers)
+
+    assert _placed(result) == [BETA]
+    assert _waiting(result) == {ALPHA: REFUSED, COSTLY: LOSES}
