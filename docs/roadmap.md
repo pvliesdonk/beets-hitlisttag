@@ -133,6 +133,13 @@ from that dataset. `stated`.
   only**. A remix doesn't open a gap when checking a library's
   completeness against a chart, and holding only the remix doesn't make
   the library complete for that position.
+  *Default decided (2026-12-24, `stated`):* matching defaults to the same
+  recording, and a remix or live version doesn't get the original's
+  history, even when it is the only copy in the library. *Which version
+  suffixes name the same recording (2026-12-24, `derived`):* radio,
+  single, album and similar edits, 7", mono/stereo and remasters; an
+  unrecognised suffix doesn't, outside a remaster
+  (`beetsplug/hitlisttag/variants.py`).
 - **What counts as the same song.** A re-release or remaster is the same
   song; a different version (a re-recording, another artist's cover) is
   not. A file of the song most likely stands for every re-release of it.
@@ -1100,6 +1107,26 @@ remain. `derived`.
   A-side and shared-position cases hold at acquisition (#183), not as
   catalog records. `stated` (the decisions, #162's brainstorm);
   `evidenced` (the run: #162's PR).
+- 2026-12-24 — #165 built: `chartsgen` resolves tracks through the song
+  catalog, so a track gets its song's history across spellings and charts,
+  and never writes `catalog.json`. Owner decisions: the default strictness
+  is the same recording, and a remix or live version doesn't get the
+  original's history, even when it is the only copy; and a suffix is
+  handled by a second lookup with it dropped, picked over folding suffixes
+  into the match key and over only suggesting aliases. `stated`. Approved
+  with the design: the `variants` setting (`strict`, `recording`,
+  `loose`); the second lookup filling only the charts the fuller title left
+  undecided, on the track's side only, so the setting never changes how the
+  catalog loads; the list of suffixes; the new report parts; and leaving a
+  chart with a dangling link alone rather than writing part of its history.
+  `derived`. Real-data run, on the three charts re-split from the dev cache
+  and the owner's 9,250 tracks: `strict` with an empty catalog gives the old
+  lookup's result for every track; the default fills charts for 99 tracks,
+  all read through, and changes no existing result; misses go from 2,631 to
+  2,532, of which 296 name the likely charted song. On 28 copied tracks,
+  merging the two spellings of *Born in the U.S.A.* added its 27 Top 2000
+  editions, a repeat run rewrote nothing, and a broken link left the chart's
+  object alone. `evidenced` (the run: #165's PR).
 
 [n116]: https://github.com/pvliesdonk/beets-hitlisttag/issues/116#issuecomment-5967254464
 [n172]: https://github.com/pvliesdonk/beets-hitlisttag/issues/172#issuecomment-5995755414

@@ -665,6 +665,10 @@ class CatalogIndex:
     links' recorded names and their raw songs' live names), skipping raw
     songs any catalog song links; several distinct raw songs matching in one
     chart make that chart ambiguous.
+
+    An ``unclaimed`` lookup that reaches the raw lookup never gives the
+    placements of a raw song a catalog song links; a chart where one matches is
+    ambiguous.
     """
 
     def __init__(
@@ -720,7 +724,11 @@ class CatalogIndex:
         }
         return cls(raw, catalog, placements_by_song(datasets), names, report)
 
-    def lookup(self, artist: str, title: str) -> LookupResult:
+    def lookup(
+        self, artist: str, title: str, *, unclaimed: bool = False
+    ) -> LookupResult:
+        """A partly dangling chart is in both ``placements`` and
+        ``unbound_charts``; the caller must hold it back."""
         key = (match_key(artist), match_key(title))
         if not key[0] or not key[1]:
             return LookupResult(normalized=None, placements={}, ambiguous_charts=set())
@@ -728,6 +736,8 @@ class CatalogIndex:
         if sid is None:
             sid = self._implicit.get(key)
         if sid is None:
+            if unclaimed:
+                return self._unclaimed_lookup(key)
             return self._raw.lookup(artist, title)
         placements: dict[str, list[Placement]] = {}
         unbound: set[str] = set()
@@ -752,6 +762,22 @@ class CatalogIndex:
             placements=placements,
             ambiguous_charts=ambiguous,
             unbound_charts=unbound,
+            catalog_song=sid,
+        )
+
+    def _unclaimed_lookup(self, key: tuple[str, str]) -> LookupResult:
+        """The raw lookup, except that a chart where a matching raw song is
+        linked by a catalog song is ambiguous: it gives nothing, but is named."""
+        placements: dict[str, list[Placement]] = {}
+        ambiguous: set[str] = set()
+        for chart, songs in self._raw.songs_for(key).items():
+            claimed = any((chart, raw_id) in self._claimed for raw_id in songs)
+            if len(songs) == 1 and not claimed:
+                (placements[chart],) = songs.values()
+            else:
+                ambiguous.add(chart)
+        return LookupResult(
+            normalized=key, placements=placements, ambiguous_charts=ambiguous
         )
 
     def _known_keys(self, sid: str) -> set[tuple[str, str]]:

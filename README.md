@@ -259,11 +259,26 @@ linked spellings), skipping raw songs another catalog song links. Merging
 two Top 40 spellings therefore keeps the song's Top 2000 history, and a
 song's first entry in a chart you never linked is still found. If its
 names match several raw songs in such a chart, that chart is ambiguous, as
-in the plain match. A chart whose only link is dangling stays unresolved
-until you re-link it.
-`chartsgen` does not consult the catalog yet
-([#165](https://github.com/pvliesdonk/beets-hitlisttag/issues/165)); the
-`chartscatalog` commands read and write it.
+in the plain match. A chart with a dangling link stays unresolved until you
+re-link it, even when another of the song's links in that chart is bound.
+
+`chartsgen` may also look a track up by a shortened title, its title without
+a version suffix (see [`chartsgen`](#chartsgen)). The title as it is comes
+first, and a shortened one only fills charts still undecided. So merging two
+spellings normally costs a track no history, but in three cases a chart
+stays unresolved and is reported; whatever the tag holds for it stays:
+
+- The full title and the shortened one belong to different catalog songs.
+  They may be separate on purpose, so `chartsgen` doesn't join them. It names
+  both, and `beet chartscatalog merge` makes them one.
+- The shortened title is the name of raw songs that several catalog songs
+  link. It belongs to none of them, and the chart is reported as ambiguous.
+- A merged song's names match several raw songs in a chart it doesn't link.
+  The chart is ambiguous, and no shortened title is tried for it.
+
+`chartsgen` reads the catalog and never writes it: a re-bound link (below) is
+used, and `beet chartscatalog check` saves it. A catalog that can't be read
+stops `chartsgen` before it touches a file.
 
 **After a re-acquisition.** A link points at a raw id; a forced or
 from-scratch re-acquisition can re-mint ids or respell names. On every use
@@ -497,31 +512,82 @@ beet chartsgen [QUERY]
 ```
 
 Without a query it processes every item in the library. Each track's
-artist and title are matched against the dataset's songs — exact
+artist and title are matched through [the song
+catalog](#the-song-catalog) against the dataset's songs — exact
 matching, insensitive to case, diacritics, punctuation, and whitespace,
 and to three differences between sources that are not differences
-between songs: a `((…))` disambiguator in a name (top40.nl's
-`The Scorpions ((GBR))`), `&` against `and`, and one leading `The`
-(unless it is the whole name). Anything else — a qualifier such as
-`(live)` or `- Remix`, `feat.` against `featuring`, a Dutch `De` — is a
-different name to the matcher. For every chart with a match, the chart's object in the track's
+between songs: a `((…))` disambiguator in a name (top40.nl's `The
+Scorpions ((GBR))`), `&` against `and`, and one leading `The` (unless it
+is the whole name). Anything else — `feat.` against `featuring`, a Dutch
+`De` — is a different name to the matcher; version suffixes are covered
+below. For every chart with a match, the chart's object in the track's
 `CHARTS` tag is replaced wholesale from the dataset. Everything else in
-the tag is left untouched: charts the dataset does not know, and charts
-where this particular song has no match, survive unchanged, so
-generation never destroys externally written data. An existing tag that
-does not parse is treated as absent: if the track gets any generated
-data, the whole tag is replaced by it; if the track matches nothing, the
-unparseable tag is left on disk untouched. Either way the parse failure
-is reported.
+the tag is left untouched: charts the dataset does not know, charts
+where this particular song has no match, and charts held back for one of
+the reasons the report gives, survive unchanged, so generation never
+destroys externally written data. An existing tag that does not parse is
+treated as absent: if the track gets any generated data, the whole tag
+is replaced by it; if the track matches nothing, the unparseable tag is
+left on disk untouched. Either way the parse failure is reported.
+
+**Version suffixes.** A suffix is a trailing `(…)` or `[…]`, or the part
+after a dash with a space on both sides, such as `Levels (radio edit)` or
+`Levels - Radio Edit`. The title as it is, aliases included, is tried first.
+For charts it leaves undecided, `chartsgen` then drops the last suffix, and
+repeats, so that each chart takes the nearest title that matches it. Only the
+track's title is shortened: never the artist, and never the chart's names, so
+a track called `Levels` doesn't match a chart entry `Levels (radio edit)`
+without an alias (`beet chartscatalog alias`). The `variants` setting decides
+which suffixes may be dropped:
+
+- `recording` (default): those that name the same recording.
+- `strict`: none.
+- `loose`: any trailing bracket or dash part, whatever it says.
+
+The same recording means radio edits, single and album versions, 7", mono
+and stereo, and remasters: `(radio edit)`, `- Single Version`, `(album
+version)`, `(7" version)`, `(mono)`, `[Remastered 1997]`, and Dutch
+one-word forms such as `(albumversie)`. Remixes, live and acoustic takes,
+extended, 12" and club versions are not: `(remix)`, `(live)`, `(acoustic)`,
+`(extended version)`, `(12" version)`, `(club mix)`, `(club version
+remaster)`. So under the default such a track doesn't get the original's
+history, even if it's the only copy you have. A suffix the plugin doesn't
+recognise, such as `(video edit)`, doesn't match either; if that leaves the
+track unmatched and the shortened title charted, the report says so. A
+remaster is the exception: beside "remaster", other words don't matter
+(`(2015 Paisley Park remaster)`), unless one names another version
+(`remix`, `live`, `12"`, `club` and the like, as in `(club remaster)`), or
+`version`, `edit` or `mix` stands next to a word the plugin doesn't
+recognise, as in `(Japanese version remaster)`.
 
 Tracks with no unambiguous match get no generated data — they are
 reported, never guessed at. The end-of-run report counts generated
-tracks and lists unmatched tracks, ambiguous tracks (where distinct
-dataset songs collapse onto the same normalized artist/title), tracks
-whose metadata normalizes to nothing, unreadable files, files that
-could not be written, and existing `CHARTS` tags that failed to parse.
-A track only counts as generated once its file holds the generated
+tracks and lists unmatched tracks, ambiguous tracks (where a name fits
+several dataset songs, or, for a shortened title, songs the catalog has
+linked), tracks whose metadata normalizes to nothing, unreadable files,
+files that could not be written, and existing `CHARTS` tags that failed to
+parse. A track only counts as generated once its file holds the generated
 data; on a write failure neither the file nor the database is touched.
+
+The report also has these parts, each shown only when it applies:
+
+- `Matched without a version suffix: N.` counts the tracks that got at least
+  one chart through a shortened title. `beet -v chartsgen` shows each chart
+  and the title it matched, so you can trace a wrong match.
+- An unmatched track whose shortened title did chart ends in
+  `[charted as: Artist - Title]`, whatever `variants` is set to. If it should
+  have that history, add its spelling to the song with
+  `beet chartscatalog alias`.
+- `Tracks whose catalog song has a link to re-link`: a chart with a dangling
+  link is left alone, so that half a history never replaces a full one. The
+  track's other charts are generated. Run `beet chartscatalog check`.
+- `Tracks whose title and shortened title are different catalog songs`, as
+  `[top40: @1 Artist - Title, @2 Artist - Title]`: the listed charts were not
+  generated; `beet chartscatalog merge @1 @2` joins the two.
+- `Tracks with two positions in one edition`: a merged song has two entries
+  in one edition, and the better position was kept. If they are different
+  songs, undo the merge. The same position twice counts once and isn't
+  listed.
 
 A track whose file already holds exactly the generated chart data isn't
 written again; only its database entry is brought up to date. So a run
@@ -659,6 +725,16 @@ hitlisttag:
 
 The song catalog lives at `dataset_dir/catalog.json`; `catalog` is a reserved
 hitlist name.
+
+The `variants` key sets which version suffixes `chartsgen` may drop from a
+track's title to find it (see [`chartsgen`](#chartsgen)): `strict`,
+`recording` (the default) or `loose`. Any other value makes `chartsgen` stop
+with an error; other commands don't read the key.
+
+```yaml
+hitlisttag:
+  variants: recording
+```
 
 Ingestor scripts of your own are read from `ingestor_dir`, which
 defaults to `ingestors` under the beets configuration directory (for

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import logging
 import os
 import shutil
 from pathlib import Path
@@ -616,3 +617,478 @@ class TestUnchangedNotRewritten:
         assert writes == ["Song A"]
         assert _file_charts(item)[0][key] == {"score": 4, "highest": 1}[key]
         assert type(_file_charts(item)[0][key]) is int
+
+
+# ── the song catalog and the `variants` setting ─────────────────────────────
+
+
+def _edition(axes: dict, size: int, *entries: tuple[int, str]) -> dict:
+    return {
+        "axes": axes,
+        "size": size,
+        "entries": [{"position": p, "songs": [sid]} for p, sid in entries],
+    }
+
+
+def _dataset(dataset_dir, chart, songs: dict, *editions: dict) -> None:
+    """``songs`` maps a raw id to (artist, title)."""
+    _write_dataset(
+        dataset_dir,
+        chart,
+        {
+            "chart": chart,
+            "songs": {s: {"artist": a, "title": t} for s, (a, t) in songs.items()},
+            "editions": list(editions),
+        },
+    )
+
+
+def _link(chart, song, artist="Artist A", title="Song A") -> dict:
+    return {"chart": chart, "song": song, "artist": artist, "title": title}
+
+
+def _entry(artist, title, links, aliases=()) -> dict:
+    """One catalog song."""
+    return {
+        "artist": artist,
+        "title": title,
+        "aliases": [{"artist": a, "title": t} for a, t in aliases],
+        "links": list(links),
+    }
+
+
+def _write_catalog(dataset_dir, *entries: dict) -> None:
+    """Songs get the ids 1, 2, ... in the order given."""
+    songs = {str(n): entry for n, entry in enumerate(entries, 1)}
+    _write_dataset(dataset_dir, "catalog", {"catalog": 1, "songs": songs})
+
+
+def _top40(dataset_dir, songs: dict, *entries: tuple[int, str]) -> None:
+    """One weekly edition per entry, in week order."""
+    _dataset(
+        dataset_dir,
+        "top40",
+        songs,
+        *(
+            _edition({"year": 2023, "week": week}, 40, entry)
+            for week, entry in enumerate(entries, 1)
+        ),
+    )
+
+
+def _charts_by_name(item) -> dict[str, dict]:
+    return {c["name"]: c for c in _file_charts(item)}
+
+
+def _file_bytes(item) -> bytes:
+    return Path(os.fsdecode(item.path)).read_bytes()
+
+
+_FRIENDS = "Artist A and Friends"
+_RELINK = "Tracks whose catalog song has a link to re-link"
+_CONFLICT = "Tracks whose title and shortened title are different catalog songs"
+_CLASH = "Tracks with two positions in one edition"
+_SHORTENED = "Matched without a version suffix: 1."
+
+
+def _merged_song(dataset_dir) -> None:
+    """Two top40 spellings and one top2000 spelling, merged into one song.
+
+    The later top40 spelling is linked first, so the links are in reverse
+    chronological order.
+    """
+    _top40(
+        dataset_dir,
+        {"1": ("Artist A", "Song A"), "2": (_FRIENDS, "Song A")},
+        (2, "1"),
+        (5, "2"),
+    )
+    _dataset(
+        dataset_dir,
+        "top2000",
+        {"1": ("Artist Alpha", "Song A")},
+        _edition({"year": 2023}, 10, (4, "1")),
+    )
+    _write_catalog(
+        dataset_dir,
+        _entry(
+            "Artist A",
+            "Song A",
+            [
+                _link("top40", "2", _FRIENDS),
+                _link("top40", "1"),
+                _link("top2000", "1", "Artist Alpha"),
+            ],
+        ),
+    )
+
+
+class TestCatalog:
+    @pytest.mark.parametrize("artist", ["Artist A", _FRIENDS])
+    def test_merged_spellings_give_one_history(self, env, artist):
+        helper, plugin, dataset_dir = env
+        _merged_song(dataset_dir)
+        item = _add_file_item(helper, artist=artist, title="Song A")
+
+        plugin.generate(helper.lib, _opts(), [])
+
+        charts = _charts_by_name(item)
+        assert charts["top40"]["positions"] == {"2023": {"1": 2, "2": 5}}
+        assert charts["top40"]["score"] == 39 + 36
+        assert charts["top2000"]["positions"] == {"2023": 4}
+
+    def test_merged_tag_indistinguishable_from_external(self, env, capsys):
+        helper, plugin, dataset_dir = env
+        _merged_song(dataset_dir)
+        gen = _add_file_item(
+            helper, artist="Artist A", title="Song A", album="GenAlbum"
+        )
+        ext = _add_file_item(
+            helper, artist="Artist A", title="Song A", album="ExtAlbum"
+        )
+
+        plugin.generate(helper.lib, _opts(), ["album:GenAlbum"])
+
+        mf = MediaFile(syspath(ext.path))
+        mf.artist = "Artist A"
+        mf.title = "Song A"
+        mf.album = "ExtAlbum"
+        mf.charts = MediaFile(syspath(gen.path)).charts
+        mf.save()
+        ext.read()
+        ext.store()
+        plugin.update(helper.lib, _opts(), [])
+
+        fresh_gen = helper.lib.get_item(gen.id)
+        fresh_ext = helper.lib.get_item(ext.id)
+        assert (
+            fresh_gen["charts"].to_json_string() == fresh_ext["charts"].to_json_string()
+        )
+        for chart in ("top2000", "top40"):
+            for suffix in ("", "_score", "_highest", "_when"):
+                assert fresh_gen[chart + suffix] == fresh_ext[chart + suffix]
+
+        capsys.readouterr()
+        plugin.show_charts(helper.lib, _opts(full=False), [])
+        out = capsys.readouterr().out
+        assert out.count("top40:") == 2
+        plugin.show_hitlist(
+            helper.lib,
+            _opts(format=None, show_missing=False),
+            ["top40", "2023", "2"],
+        )
+        out = capsys.readouterr().out
+        assert "GenAlbum" in out
+        assert "ExtAlbum" in out
+
+    def test_second_run_over_a_merged_song_writes_nothing(
+        self, env, capsys, monkeypatch
+    ):
+        helper, plugin, dataset_dir = env
+        _merged_song(dataset_dir)
+        item = _add_file_item(helper, artist="Artist A", title="Song A")
+        plugin.generate(helper.lib, _opts(), [])
+        charts = _charts_by_name(item)
+        assert charts["top40"]["positions"] == {"2023": {"1": 2, "2": 5}}
+        assert charts["top2000"]["positions"] == {"2023": 4}
+        capsys.readouterr()
+        writes: list[str] = []
+        monkeypatch.setattr(Item, "try_write", lambda self, *a, **k: writes.append(1))
+
+        plugin.generate(helper.lib, _opts(), [])
+
+        assert writes == []
+        assert "Already up to date, not rewritten: 1." in capsys.readouterr().out
+
+    def test_radio_edit_matches_by_default(self, env, capsys):
+        helper, plugin, dataset_dir = env
+        _write_dataset(dataset_dir, "top2000", _TOP2000)
+        item = _add_file_item(helper, artist="Artist A", title="Song A (radio edit)")
+
+        plugin.generate(helper.lib, _opts(), [])
+
+        assert _charts_by_name(item)["top2000"]["positions"] == {"2022": 1, "2023": 3}
+        assert _SHORTENED in capsys.readouterr().out
+
+        # Counted again when the tag turns out to be up to date already.
+        plugin.generate(helper.lib, _opts(), [])
+
+        assert _SHORTENED in capsys.readouterr().out
+
+    def test_shortened_match_not_counted_when_the_write_fails(
+        self, env, capsys, monkeypatch
+    ):
+        helper, plugin, dataset_dir = env
+        _write_dataset(dataset_dir, "top2000", _TOP2000)
+        _add_file_item(helper, artist="Artist A", title="Song A (radio edit)")
+        monkeypatch.setattr(Item, "try_write", lambda self, *a, **k: False)
+
+        plugin.generate(helper.lib, _opts(), [])
+
+        out = capsys.readouterr().out
+        assert "Files that could not be written:" in out
+        assert "without a version suffix" not in out
+
+    def test_shortened_match_is_logged_with_the_title_used(self, env, caplog):
+        helper, plugin, dataset_dir = env
+        _write_dataset(dataset_dir, "top2000", _TOP2000)
+        _add_file_item(helper, artist="Artist A", title="Song A (radio edit)")
+
+        with caplog.at_level(logging.DEBUG, logger="beets.hitlisttag"):
+            plugin.generate(helper.lib, _opts(), [])
+
+        assert any(
+            "top2000 matched as 'Song A'" in record.getMessage()
+            for record in caplog.records
+        )
+
+    def test_live_track_keeps_its_tag_and_is_reported(self, env, capsys):
+        helper, plugin, dataset_dir = env
+        _write_dataset(dataset_dir, "top2000", _TOP2000)
+        item = _add_file_item(helper, artist="Artist A", title="Song A (live)")
+        _seed_file_charts(item, ChartList([_make_chart("top2000")]))
+        before = _file_bytes(item)
+
+        plugin.generate(helper.lib, _opts(), [])
+
+        assert _file_bytes(item) == before
+        lines = capsys.readouterr().out.splitlines()
+        unmatched = lines[lines.index("Unmatched tracks:") + 1]
+        assert "Song A (live)" in unmatched
+        assert unmatched.endswith("[charted as: Artist A - Song A]")
+
+    def test_strict_and_loose(self, env, capsys):
+        helper, plugin, dataset_dir = env
+        _write_dataset(dataset_dir, "top2000", _TOP2000)
+        edit = _add_file_item(helper, artist="Artist A", title="Song A (radio edit)")
+        live = _add_file_item(helper, artist="Artist A", title="Song A (live)")
+
+        config["hitlisttag"]["variants"] = "strict"
+        plugin.generate(helper.lib, _opts(), [])
+
+        out = capsys.readouterr().out
+        assert "Generated charts for 0 of 2 tracks." in out
+        assert out.count("[charted as: Artist A - Song A]") == 2
+        assert _file_charts(edit) == []
+
+        config["hitlisttag"]["variants"] = "loose"
+        plugin.generate(helper.lib, _opts(), [])
+
+        assert "Generated charts for 2 of 2 tracks." in capsys.readouterr().out
+        assert "top2000" in _charts_by_name(live)
+
+    @pytest.mark.parametrize("value", ["Loose", None, True])
+    def test_invalid_variants_is_user_error(self, env, value):
+        helper, plugin, dataset_dir = env
+        _write_dataset(dataset_dir, "top2000", _TOP2000)
+        item = _add_file_item(helper, artist="Artist A", title="Song A")
+        before = _file_bytes(item)
+        config["hitlisttag"]["variants"] = value
+
+        with pytest.raises(ui.UserError, match="strict, recording, loose"):
+            plugin.generate(helper.lib, _opts(), [])
+
+        assert _file_bytes(item) == before
+
+    def test_malformed_catalog_is_user_error(self, env):
+        helper, plugin, dataset_dir = env
+        _write_dataset(dataset_dir, "top2000", _TOP2000)
+        _write_catalog(dataset_dir, _entry("Artist A", "Song A", links=[]))
+        item = _add_file_item(helper, artist="Artist A", title="Song A")
+        before = _file_bytes(item)
+
+        with pytest.raises(ui.UserError, match="catalog.json"):
+            plugin.generate(helper.lib, _opts(), [])
+
+        assert _file_bytes(item) == before
+
+    def test_dangling_chart_left_alone_others_generated(self, env, capsys):
+        helper, plugin, dataset_dir = env
+        _top40(dataset_dir, {"1": ("Artist A", "Song A")}, (2, "1"))
+        _write_dataset(dataset_dir, "top2000", _TOP2000)
+        _write_catalog(
+            dataset_dir,
+            _entry(
+                "Artist A",
+                "Song A",
+                [
+                    _link("top40", "1"),
+                    _link("top40", "9", title="Gone"),
+                    _link("top2000", "1"),
+                ],
+            ),
+        )
+        item = _add_file_item(helper, artist="Artist A", title="Song A")
+        external = _make_chart(
+            "top40", ("year", "week"), {"1999": {"1": 7}}, score=123, highest=7
+        )
+        _seed_file_charts(item, ChartList([external]))
+        before = _charts_by_name(item)["top40"]
+
+        plugin.generate(helper.lib, _opts(), [])
+
+        charts = _charts_by_name(item)
+        assert json.dumps(charts["top40"]) == json.dumps(before)
+        assert charts["top2000"]["positions"] == {"2022": 1, "2023": 3}
+        lines = capsys.readouterr().out.splitlines()
+        heading = next(i for i, line in enumerate(lines) if line.startswith(_RELINK))
+        assert lines[heading + 1].endswith("[top40]")
+
+    def test_only_dangling_is_listed_for_relinking_not_unmatched(self, env, capsys):
+        helper, plugin, dataset_dir = env
+        _top40(dataset_dir, {"1": ("Artist B", "Song B")}, (2, "1"))
+        _write_catalog(
+            dataset_dir,
+            _entry(
+                "Artist A",
+                "Song A",
+                [_link("top40", "9")],
+                aliases=[("Artist A", "Song A")],
+            ),
+        )
+        item = _add_file_item(helper, artist="Artist A", title="Song A")
+
+        plugin.generate(helper.lib, _opts(), [])
+
+        out = capsys.readouterr().out
+        assert _RELINK in out
+        assert "Unmatched tracks:" not in out
+        assert _file_charts(item) == []
+
+    def test_link_to_unconfigured_chart_is_reported(self, env, capsys):
+        helper, plugin, dataset_dir = env
+        _write_dataset(dataset_dir, "top2000", _TOP2000)
+        _write_catalog(
+            dataset_dir,
+            _entry(
+                "Artist A",
+                "Song A",
+                [_link("top2000", "1"), _link("oldchart", "1")],
+            ),
+        )
+        item = _add_file_item(helper, artist="Artist A", title="Song A")
+
+        plugin.generate(helper.lib, _opts(), [])
+
+        out = capsys.readouterr().out
+        assert _RELINK in out
+        assert "[oldchart]" in out
+        assert list(_charts_by_name(item)) == ["top2000"]
+
+    def test_conflict_names_both_songs(self, env, capsys):
+        helper, plugin, dataset_dir = env
+        _top40(dataset_dir, {"1": ("Artist A", "Song A")}, (2, "1"))
+        _dataset(
+            dataset_dir,
+            "top2000",
+            {"1": ("Artist A", "Song A (edit)")},
+            _edition({"year": 2023}, 10, (4, "1")),
+        )
+        _write_catalog(
+            dataset_dir,
+            _entry(
+                "Artist A",
+                "The Edit",
+                [_link("top2000", "1", title="Song A (edit)")],
+            ),
+            _entry("Artist A", "The Original", [_link("top40", "1")]),
+        )
+        item = _add_file_item(helper, artist="Artist A", title="Song A (edit)")
+
+        plugin.generate(helper.lib, _opts(), [])
+
+        out = capsys.readouterr().out
+        assert _CONFLICT in out
+        assert "[top40: @1 Artist A - The Edit, @2 Artist A - The Original]" in out
+        assert list(_charts_by_name(item)) == ["top2000"]
+
+    def test_conflict_with_nothing_to_generate_is_not_unmatched(self, env, capsys):
+        helper, plugin, dataset_dir = env
+        _top40(dataset_dir, {"1": ("Artist A", "Song A")}, (2, "1"))
+        _write_catalog(
+            dataset_dir,
+            _entry(
+                "Artist A",
+                "The Edit",
+                [_link("top2000", "9", title="Gone")],
+                aliases=[("Artist A", "Song A (edit)")],
+            ),
+            _entry("Artist A", "The Original", [_link("top40", "1")]),
+        )
+        item = _add_file_item(helper, artist="Artist A", title="Song A (edit)")
+
+        plugin.generate(helper.lib, _opts(), [])
+
+        out = capsys.readouterr().out
+        assert _CONFLICT in out
+        assert _RELINK in out
+        assert "Unmatched tracks:" not in out
+        assert _file_charts(item) == []
+
+    def test_shorter_title_claimed_by_two_songs_is_ambiguous(self, env, capsys):
+        helper, plugin, dataset_dir = env
+        _top40(dataset_dir, {"1": ("Artist A", "Song A")}, (2, "1"))
+        _write_dataset(dataset_dir, "top2000", _TOP2000)
+        _write_catalog(
+            dataset_dir,
+            _entry("Artist A", "One", [_link("top40", "1")]),
+            _entry("Artist A", "Two", [_link("top2000", "1")]),
+        )
+        item = _add_file_item(helper, artist="Artist A", title="Song A (radio edit)")
+
+        plugin.generate(helper.lib, _opts(), [])
+
+        out = capsys.readouterr().out
+        assert "Ambiguous tracks" in out
+        assert "[top2000, top40]" in out
+        assert "Unmatched tracks:" not in out
+        assert _file_charts(item) == []
+
+    def test_two_positions_in_one_edition(self, env, capsys):
+        helper, plugin, dataset_dir = env
+        _dataset(
+            dataset_dir,
+            "top2000",
+            {"1": ("Artist A", "Song A"), "2": ("Artist Alpha", "Song A")},
+            _edition({"year": 2023}, 10, (2, "1"), (6, "2")),
+        )
+        _write_catalog(
+            dataset_dir,
+            _entry(
+                "Artist A",
+                "Song A",
+                [_link("top2000", "1"), _link("top2000", "2", "Artist Alpha")],
+            ),
+        )
+        item = _add_file_item(helper, artist="Artist A", title="Song A")
+
+        plugin.generate(helper.lib, _opts(), [])
+
+        chart = _charts_by_name(item)["top2000"]
+        assert chart["positions"] == {"2023": 2}
+        assert chart["score"] == 9
+        lines = capsys.readouterr().out.splitlines()
+        heading = next(i for i, line in enumerate(lines) if line.startswith(_CLASH))
+        assert lines[heading + 1].endswith("[top2000]")
+
+    def test_rebind_is_used_but_not_written(self, env):
+        helper, plugin, dataset_dir = env
+        _top40(dataset_dir, {"1": (_FRIENDS, "Song A")}, (2, "1"))
+        _write_dataset(dataset_dir, "top2000", _TOP2000)
+        _write_catalog(
+            dataset_dir,
+            _entry(
+                "Artist A",
+                "Song A",
+                [_link("top2000", "1"), _link("top40", "77", _FRIENDS)],
+            ),
+        )
+        catalog = (dataset_dir / "catalog.json").read_bytes()
+        # Spelled as in the top2000, so the top40 data can only come through
+        # the re-bound link.
+        item = _add_file_item(helper, artist="Artist A", title="Song A")
+
+        plugin.generate(helper.lib, _opts(), [])
+
+        assert _charts_by_name(item)["top40"]["positions"] == {"2023": {"1": 2}}
+        assert (dataset_dir / "catalog.json").read_bytes() == catalog

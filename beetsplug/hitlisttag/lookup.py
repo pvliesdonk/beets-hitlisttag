@@ -92,6 +92,8 @@ class LookupResult:
     # Charts in which a catalog song's link is dangling (catalog.py); the raw
     # lookup never sets it.
     unbound_charts: set[str] = field(default_factory=set)
+    # The catalog song that answered; None for a raw match.
+    catalog_song: str | None = None
 
     @property
     def unnormalizable(self) -> bool:

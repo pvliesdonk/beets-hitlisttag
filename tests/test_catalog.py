@@ -1329,6 +1329,42 @@ class TestResolve:
         index = self._index(Catalog({}, Path("mem")))
         assert index.bind_report.all() == []
 
+    def test_lookup_names_the_catalog_song(self):
+        song = CatalogSong(
+            "1",
+            "Nena",
+            "99 Luftballons",
+            [Alias("Nena", "99 Red Balloons")],
+            [Link("top40", "2", "Nena", "99 Luftballons")],
+        )
+        index = self._index(Catalog({"1": song}, Path("mem")))
+        assert index.lookup("Nena", "99 Red Balloons").catalog_song == "1"  # alias
+        assert index.lookup("Nena", "99 Luftballons").catalog_song == "1"  # implicit
+        assert index.lookup("Scorpions", "Hello Josephine").catalog_song is None
+        assert index.lookup("Nobody", "Nothing").catalog_song is None
+
+    def test_unclaimed_leaves_linked_raw_songs_ambiguous(self):
+        songs = {
+            "1": CatalogSong(
+                "1",
+                "Nena",
+                "99 Luftballons",
+                links=[Link("top40", "2", "Nena", "99 Luftballons")],
+            ),
+            "2": CatalogSong(
+                "2",
+                "Nena",
+                "99 Luftballons",
+                links=[Link("top2000", "2", "Nena", "99 Luftballons")],
+            ),
+        }
+        index = self._index(Catalog(songs, Path("mem")))
+        plain = index.lookup("Nena", "99 Luftballons")
+        assert set(plain.placements) == {"top40", "top2000"}
+        unclaimed = index.lookup("Nena", "99 Luftballons", unclaimed=True)
+        assert unclaimed.placements == {}
+        assert unclaimed.ambiguous_charts == {"top40", "top2000"}
+
 
 class TestFallback:
     """#179: links decide the charts they name; every other chart resolves by
