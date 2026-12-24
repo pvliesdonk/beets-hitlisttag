@@ -8,7 +8,14 @@ from pathlib import Path
 
 import pytest
 
-from beetsplug.hitlisttag.catalog import Catalog, CatalogIndex, live_charts
+from beetsplug.hitlisttag.catalog import (
+    Alias,
+    Catalog,
+    CatalogIndex,
+    CatalogSong,
+    Link,
+    live_charts,
+)
 from beetsplug.hitlisttag.charts import ChartList
 from beetsplug.hitlisttag.dataset import Edition, Entry, HitlistData, Song
 from beetsplug.hitlisttag.seed import Candidate, Track, scan, tag_positions
@@ -32,8 +39,11 @@ def _top100(editions, chart="top100"):
     return HitlistData(chart, songs, out, Path(chart))
 
 
-def _scan(datasets, tracks, variants="recording"):
-    index = CatalogIndex.from_datasets(datasets, Catalog({}, Path("mem")), log)
+EMPTY = Catalog({}, Path("mem"))
+
+
+def _scan(datasets, tracks, variants="recording", catalog=EMPTY):
+    index = CatalogIndex.from_datasets(datasets, catalog, log)
     return scan(tracks, live_charts(datasets), index, HITLISTS, variants)
 
 
@@ -130,11 +140,14 @@ def test_untagged_track_is_not_counted():
     assert (result.tagged, result.matching) == (0, 0)
 
 
-def _two_charts(top40_artist):
-    song = Song("7", top40_artist, "Tune")
+def _top40(artist, title="Tune"):
+    song = Song("7", artist, title)
     edition = Edition({"year": 1990, "week": 3}, 40, [Entry(5, [song], {})])
-    top40 = HitlistData("top40", {"7": song}, [edition], Path("top40"))
-    return [_one("P.M. Act", "Tune"), top40]
+    return HitlistData("top40", {"7": song}, [edition], Path("top40"))
+
+
+def _two_charts(top40_artist):
+    return [_one("P.M. Act", "Tune"), _top40(top40_artist)]
 
 
 BOTH = {"top100": {((1990,), 1)}, "top40": {((1990, 3), 5)}}
@@ -150,6 +163,66 @@ def test_uncertain_chart_makes_the_track_uncertain():
     result = _scan(_two_charts("Else"), [Track("P.M. Act", "Tune", BOTH)])
 
     assert _found(result) == [({"top40": ["7"], "top100": ["1"]}, "artist differs")]
+
+
+def test_matched_chart_does_not_question_the_name():
+    data = [_one("PM Act", "Tune (Live)"), _top40("P.M. Act")]
+
+    result = _scan(data, [Track("P.M. Act", "Tune (Live)", BOTH)], "loose")
+
+    assert _found(result) == [({"top40": ["7"], "top100": ["1"]}, "clear")]
+
+
+def test_chart_matched_through_an_alias_does_not_question_the_name():
+    song = CatalogSong(
+        "1",
+        "P.M. Act",
+        "Tune",
+        (Alias("P.M. Act", "Tune"),),
+        (Link("top40", "7", "Else", "Other Name"),),
+    )
+    data = [_one("PM Act", "Tune"), _top40("Else", "Other Name")]
+
+    result = _scan(
+        data,
+        [Track("P.M. Act", "Tune", BOTH)],
+        catalog=Catalog({"1": song}, Path("mem")),
+    )
+
+    assert _found(result) == [({"top40": ["7"], "top100": ["1"]}, "clear")]
+
+
+def test_unmatched_chart_still_questions_a_remix_matched_elsewhere():
+    data = [_one("PM Act", "Tune"), _top40("P.M. Act")]
+    tracks = [Track("P.M. Act", "Tune (Someone remix)", BOTH)]
+
+    result = _scan(data, tracks, "loose")
+
+    assert _found(result) == [
+        ({"top40": ["7"], "top100": ["1"]}, "names another version")
+    ]
+
+
+def test_positions_settle_an_ambiguous_name():
+    data = _top100(
+        {
+            1990: [(1, [("1", "Act", "Tune")])],
+            1991: [(1, [("2", "Act", "Tune!")])],
+        }
+    )
+
+    result = _scan([data], [_track("Act", "Tune", 1990)])
+
+    assert _found(result) == [({"top100": ["1"]}, "clear")]
+
+
+def test_the_nearest_equal_titles_decide_the_reason():
+    # Dropping "(Theme)" is enough to meet; "(Live)" need not go.
+    data = [_one("PM Act", "Tune (Live)")]
+
+    result = _scan(data, [_track("P.M. Act", "Tune (Live) (Theme)", 1990)])
+
+    assert _found(result) == [({"top100": ["1"]}, "title differs")]
 
 
 def test_chart_without_dataset_is_counted():
@@ -239,6 +312,7 @@ def test_tag_positions_follow_the_configured_axes():
         ('["year", "week"]', '{"1993": 62}'),
         ('["year", "week"]', '{"1993": {"ten": 62}}'),
         ('["year", "week"]', '{"1993": {"10": [62]}}'),
+        ('["year", "week"]', '{"1993": {"10": Infinity}}'),
     ],
 )
 def test_tag_with_other_axes_names_nothing(chart_type, positions):

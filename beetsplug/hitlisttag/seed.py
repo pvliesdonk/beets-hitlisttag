@@ -11,7 +11,7 @@ for a stated reason.
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Set
 from dataclasses import dataclass
 
 from .catalog import CatalogIndex, LiveChart
@@ -64,7 +64,8 @@ def tag_positions(
     charts: ChartList | None, hitlists: dict[str, list[str]]
 ) -> tuple[dict[str, set[Position]], list[str]]:
     """A tag's positions per configured chart, and the configured charts whose
-    tag can't be read against the chart's axes."""
+    tag can't be read against the chart's axes. A chart without positions
+    counts as no tag."""
     tagged: dict[str, set[Position]] = {}
     unreadable: list[str] = []
     for chart in charts or []:
@@ -76,7 +77,7 @@ def tag_positions(
             continue
         try:
             rows = list(chart)
-        except (TypeError, ValueError):
+        except (OverflowError, TypeError, ValueError):
             unreadable.append(chart.name)
             continue
         if any(len(row) != len(axes) + 1 for row in rows):
@@ -148,7 +149,8 @@ def scan(
                     live[chart],
                     options[chart],
                     partly=len(at) < len(track.tagged[chart]),
-                    other=bool(written[chart]) and not at.keys() <= written[chart],
+                    written=written[chart],
+                    tagged=at.keys(),
                 )
         key = (
             match_key(track.artist),
@@ -186,14 +188,22 @@ def _written(placements: list, axes: list[str]) -> set[Position]:
 
 
 def _reason(
-    track: Track, data: LiveChart, songs: list[str], *, partly: bool, other: bool
+    track: Track,
+    data: LiveChart,
+    songs: list[str],
+    *,
+    partly: bool,
+    written: set[Position],
+    tagged: Set[Position],
 ) -> str:
     """Why one chart's songs are uncertain for ``track``, or that they are clear."""
     if partly:
         return "some positions name no song"
     if len(songs) != 1:
         return "several songs fit"
-    if other:
+    if tagged <= written:
+        return _CLEAR  # the match itself settles the name
+    if written:
         return "chartsgen finds other positions"
     raw = data.songs[songs[0]]
     titles_agree, other_version = _compare_titles(track.title, raw.title)
