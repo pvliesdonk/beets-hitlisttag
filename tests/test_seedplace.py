@@ -1312,3 +1312,50 @@ def test_the_answer_that_is_ruled_out_does_not_hold_up_the_other():
 
     assert _placed(result) == [BETA]
     assert _waiting(result) == {ALPHA: REFUSED, COSTLY: LOSES}
+
+
+@pytest.mark.parametrize(
+    "first, second, apart",
+    [
+        (("Alpha", "One"), ("Beta", "Two"), ("Gamma", "Three")),
+        (("Alpha", "One"), ("Gamma", "Three"), ("Beta", "Two")),
+        (("Beta", "Two"), ("Gamma", "Three"), ("Alpha", "One")),
+    ],
+)
+def test_answers_that_meet_only_in_a_track_all_wait(first, second, apart):
+    """The untagged track gets one song by its full title and the other by the
+    shorter one. In two catalog songs, it would keep only the first."""
+    datasets = [
+        _chart("top40", ("3", "PM Act", "Tune (radio edit)")),
+        _chart("top100", ("2", "PM Act", "Tune")),
+    ]
+    tracks = [
+        _track("PM Act", "Tune (radio edit)"),
+        _track(*first, top100=2),
+        _track(*second, top100=2),
+        _track(*apart, top40=3),
+    ]
+    names = [first, second, apart]
+
+    result = _seed(datasets, tracks, answers=dict.fromkeys(names, True))
+
+    assert result.placed == []
+    assert _waiting(result) == dict.fromkeys(names, LOSES)
+
+
+@pytest.mark.parametrize("linked", [[], ["1", "2"]])
+def test_a_waiting_answer_shows_what_is_wrong_with_it_alone(linked):
+    """Beside Beta it joins songs, but without Beta it still costs a track."""
+    datasets = [*TWO_NAMES, COSTING]
+    catalog = _catalog(datasets, *((sid, [], [("top40", sid)]) for sid in linked))
+    tracks = [
+        _track(*COSTLY, top40=1, top100=3),
+        COST[1],
+        _track(*BETA, top40=2, top100=3),
+    ]
+    names = [COSTLY, BETA]
+
+    result = _seed(datasets, tracks, catalog, answers=dict.fromkeys(names, True))
+
+    assert _placed(result) == [BETA]
+    assert _facts(result.waiting) == [(*COSTLY, LOSES, [])]

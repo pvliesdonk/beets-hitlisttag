@@ -384,6 +384,24 @@ class _Library:
             self._last = (catalog, index, held)
         return self._last[1:]
 
+    def ties(self, catalog: Catalog) -> Iterable[list[tuple]]:
+        """What a lookup may go through from one to the other: the titles of a
+        track, the names a catalog song is known by, a name's raw songs."""
+
+        def nodes(names: Iterable[Alias]) -> list[tuple]:
+            return [("name", *key) for key in (n.key() for n in names) if all(key)]
+
+        for name in self.names | self.refused:
+            yield nodes(_titles(name, self))
+        for sid, song in catalog.songs.items():
+            links = [Alias(link.artist, link.title) for link in song.links]
+            known = [Alias(song.artist, song.title), *song.aliases, *links]
+            raws = [("raw", link.chart, link.song) for link in song.links]
+            yield [("song", sid), *nodes(known), *raws]
+        for chart, data in self.live.items():
+            for key, sids in data.by_key.items():
+                yield [("name", *key), *(("raw", chart, sid) for sid in sids)]
+
     def _held(self, index: CatalogIndex, artist: str, title: str) -> _Held:
         out = _Held(set(), set())
         found = resolve(index, artist, title, self.variants).placements
@@ -437,27 +455,37 @@ def _retry(
     today: dict[Name, _Held],
 ) -> Catalog:
     """``catalog`` with the waiting answers that only a neighbour's conflict held
-    up: those that fit by themselves and beside each other one that does."""
+    up: those that fit by themselves and beside each other one that does. Tracks
+    are compared with ``catalog``, so no answer may take away history that
+    another has just been given."""
     before = library.resolved(catalog)[1]
-
-    def fitting(trials: list[list[tuple[_Request, ...]]]) -> set[tuple]:
-        """Each trial with each of its requests that can be placed in it. What
-        has nothing in common is tried at once: one trial of every list."""
-        fit = set()
-        for batch in zip_longest(*trials):
-            tried = [(t, r, replace(r)) for t in batch if t for r in t]
-            copies = [copy for _, _, copy in tried]
-            _place(catalog, copies, library, today, False, before)
-            fit |= {(t, r) for t, r, copy in tried if copy.reason is None}
-        return fit
-
     copies = {replace(r, reason=None, merge=[]): r for r in requests if r.reason}
-    near = _together(list(copies), _Touching(catalog, library))
-    fit = fitting([[(r,) for r in some] for some in near])
-    near = [[r for r in some if ((r,), r) in fit] for some in near]
-    pairs = [list(combinations(some, 2)) for some in near]
-    beside = fitting(pairs)
-    clashing = {r for pair in chain(*pairs) for r in pair if (pair, r) not in beside}
+    touching = _Touching(catalog, library)
+    meeting = _together(list(copies), touching, library.ties(catalog))
+    where = {r: n for n, some in enumerate(meeting) for r in some}
+
+    def outcomes(trials: list[tuple[_Request, ...]]) -> dict[tuple, _Request]:
+        """Each trial with each of its requests -> what became of that request.
+        Trials that no track could bring together are made at once."""
+        lanes: dict[int, list[tuple[_Request, ...]]] = {}
+        for trial in trials:
+            lanes.setdefault(where[trial[0]], []).append(trial)
+        found = {}
+        for batch in zip_longest(*lanes.values(), fillvalue=()):
+            tried = {(trial, r): replace(r) for trial in batch for r in trial}
+            _place(catalog, list(tried.values()), library, today, False, before)
+            found |= tried
+        return found
+
+    for (_, request), copy in (alone := outcomes([(r,) for r in copies])).items():
+        if copy.reason:
+            copies[request].wait(copy.reason, copy.merge)
+    near = [
+        [r for r in some if not alone[(r,), r].reason]
+        for some in _together(list(copies), touching)
+    ]
+    beside = outcomes([pair for some in near for pair in combinations(some, 2)])
+    clashing = {request for (_, request), copy in beside.items() if copy.reason}
     again = [r for r in chain(*near) if r not in clashing]
     catalog = _place(catalog, again, library, today, False, before)
     for request in again:
@@ -588,9 +616,12 @@ def _groups(
                 request.wait(reason, [f"@{sid}" for sid in songs] if joining else ())
 
 
-def _together(requests: list[_Request], touching: _Touching) -> list[list[_Request]]:
+def _together(
+    requests: list[_Request], touching: _Touching, ties: Iterable[list[tuple]] = ()
+) -> list[list[_Request]]:
     """The requests that don't wait yet, split into those that share a raw
-    song, a name or a catalog song, directly or through others."""
+    song, a name or a catalog song, directly or through others. ``ties`` are
+    more of those that belong together."""
     parent: dict[tuple, tuple] = {}
 
     def root(node: tuple) -> tuple:
@@ -603,6 +634,9 @@ def _together(requests: list[_Request], touching: _Touching) -> list[list[_Reque
         nodes = touching.all(request)
         for node in [*nodes, *(("song", sid) for sid in touching.songs(nodes))]:
             parent[root(node)] = root(("request", n))
+    for nodes in ties:
+        for node in nodes[1:]:
+            parent[root(node)] = root(nodes[0])
     members: dict[tuple, list[_Request]] = {}
     for n, request in enumerate(requests):
         members.setdefault(root(("request", n)), []).append(request)
