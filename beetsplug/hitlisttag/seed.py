@@ -138,6 +138,8 @@ def scan(
         if all(at.keys() <= written[chart] for chart, at in named.items()):
             result.matching += 1
             continue
+        # Shortened titles that still name the track's own recording.
+        recording = set(shorter_titles(track.title, "recording"))
         options: dict[str, list[str]] = {}
         reason = _CLEAR
         for chart, at in named.items():
@@ -151,6 +153,8 @@ def scan(
                     partly=len(at) < len(track.tagged[chart]),
                     written=written[chart],
                     tagged=at.keys(),
+                    loose=resolution.shortened.get(chart, track.title)
+                    not in recording | {track.title},
                 )
         key = (
             match_key(track.artist),
@@ -195,6 +199,7 @@ def _reason(
     partly: bool,
     written: set[Position],
     tagged: Set[Position],
+    loose: bool,
 ) -> str:
     """Why one chart's songs are uncertain for ``track``, or that they are clear."""
     if partly:
@@ -202,8 +207,10 @@ def _reason(
     if len(songs) != 1:
         return "several songs fit"
     if tagged <= written:
-        return _CLEAR  # the match itself settles the name
-    if written:
+        # The match itself settles the name, unless it took dropping the version.
+        if not loose:
+            return _CLEAR
+    elif written:
         return "chartsgen finds other positions"
     raw = data.songs[songs[0]]
     titles_agree, other_version = _compare_titles(track.title, raw.title)

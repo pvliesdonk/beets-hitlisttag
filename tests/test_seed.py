@@ -165,15 +165,27 @@ def test_uncertain_chart_makes_the_track_uncertain():
     assert _found(result) == [({"top40": ["7"], "top100": ["1"]}, "artist differs")]
 
 
-def test_matched_chart_does_not_question_the_name():
+def test_loose_match_does_not_settle_the_version():
+    # top40 holds the plain original, top100 the live version the track is.
     data = [_one("PM Act", "Tune (Live)"), _top40("P.M. Act")]
 
     result = _scan(data, [Track("P.M. Act", "Tune (Live)", BOTH)], "loose")
 
+    assert _found(result) == [
+        ({"top40": ["7"], "top100": ["1"]}, "names another version")
+    ]
+
+
+def test_match_without_a_same_recording_suffix_leaves_a_clear_track_clear():
+    data = [_one("PM Act", "Tune"), _top40("P.M. Act")]
+
+    result = _scan(data, [Track("P.M. Act", "Tune (radio edit)", BOTH)])
+
     assert _found(result) == [({"top40": ["7"], "top100": ["1"]}, "clear")]
 
 
-def test_chart_matched_through_an_alias_does_not_question_the_name():
+@pytest.mark.parametrize("title", ["Tune", "Tune (radio edit)"])
+def test_chart_matched_through_an_alias_does_not_question_the_name(title):
     song = CatalogSong(
         "1",
         "P.M. Act",
@@ -185,7 +197,7 @@ def test_chart_matched_through_an_alias_does_not_question_the_name():
 
     result = _scan(
         data,
-        [Track("P.M. Act", "Tune", BOTH)],
+        [Track("P.M. Act", title, BOTH)],
         catalog=Catalog({"1": song}, Path("mem")),
     )
 
