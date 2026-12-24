@@ -1086,3 +1086,68 @@ def test_a_given_bind_report_is_used(monkeypatch):
     result = propose(EMPTY, ONE, entries, [track], "recording", log, report=report)
 
     assert _placed(result) == [TUNE]
+
+
+BOTH = [("top40", "1"), ("top40", "2")]
+
+
+@pytest.mark.parametrize("answer", [None, True])
+def test_only_an_answer_extends_a_song_that_links_two_of_a_chart(answer):
+    datasets = [_chart("top40", ("1", "PM Act", "Tune"), ("2", "Else", "Nothing"))]
+    catalog = _catalog(datasets, ("1", [], BOTH))
+
+    result = _seed(datasets, [_track(*TUNE, top40=1)], catalog, answers={TUNE: answer})
+
+    assert _placed(result) == ([TUNE] if answer else [])
+    assert _waiting(result) == ({} if answer else {TUNE: JOINS})
+
+
+def test_the_answer_on_the_linked_song_does_not_wait_for_the_other():
+    """They share song 3; it is Beta that would bring song 2 to song 1."""
+    datasets = [*TWO_NAMES, _chart("top100", ("3", "Cc", "Zz"))]
+    catalog = _catalog(datasets, ("1", [], [("top40", "1")]))
+    tracks = [_track(*ALPHA, top40=1, top100=3), _track(*BETA, top40=2, top100=3)]
+
+    result = _seed(datasets, tracks, catalog, answers={ALPHA: True, BETA: True})
+
+    assert _placed(result) == [ALPHA]
+    assert _waiting(result) == {BETA: JOINS}
+
+
+def test_contradicting_answers_still_refuse():
+    """Nothing says the ``yes`` is the right one."""
+    entries = _entries(ONE, [_track(*TUNE, top40=1), _track(*EDIT, top40=1)])
+    clear, asked = sorted(entries, key=lambda e: e.title == "Tune")
+
+    result = propose(
+        EMPTY,
+        ONE,
+        [clear, replace(asked, answer=True), replace(asked, answer=False)],
+        [],
+        "recording",
+        log,
+    )
+
+    assert _songs(result) == {"1": ([EDIT], [("top40", "1")])}
+
+
+def test_a_refused_song_stays_refused_when_another_is_gone():
+    entries = _entries(ONE, [_track(*TUNE, top40=1), _track(*EDIT, top40=1)])
+    clear, asked = sorted(entries, key=lambda e: e.title == "Tune")
+    shown = [("99", "Long - Gone"), *asked.charts["top40"]]
+    no = replace(asked, answer=False, charts={"top40": shown})
+
+    result = propose(EMPTY, ONE, [clear, no], [], "recording", log)
+
+    assert _songs(result) == {"1": ([EDIT], [("top40", "1")])}
+
+
+def test_no_track_loses_a_position_to_a_better_one():
+    """Joined, the two songs have two positions in one edition; the tag holds
+    the better one."""
+    datasets = [_chart("top40", ("1", "Aa", "Xx"), ("2", "Bb", "Yy"))]
+    tracks = [_track(*ALPHA, top40="1 2"), _track("Bb", "Yy")]
+
+    result = _seed(datasets, tracks, answers={ALPHA: BOTH})
+
+    assert _waiting(result) == {ALPHA: LOSES}

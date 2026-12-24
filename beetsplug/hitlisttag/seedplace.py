@@ -394,14 +394,6 @@ class _Library:
                 out.raws.update(self._raw_of[id(p)] for p in placements)
         return out
 
-    def positions(self, song: CatalogSong) -> set[Position]:
-        """Every position of the raw songs a catalog song links."""
-        return {
-            (link.chart, _edition(p.axes), p.position)
-            for link in song.links
-            for p in self._placements.get((link.chart, link.song), ())
-        }
-
 
 def _edition(axes: dict[str, int]) -> tuple[tuple[str, int], ...]:
     return tuple(sorted(axes.items()))
@@ -653,7 +645,7 @@ def _ruled_out(
         if not gained:
             continue
         titles = _titles(name, library)
-        group = _blamed(titles, gained, set(), index, proposed, changed, library)
+        group = _blamed(titles, index, proposed, changed)
         # What gives the track its name is enough, where there is such a thing:
         # the song itself may be right for the others.
         keys = {alias.key() for alias in titles}
@@ -681,18 +673,13 @@ def _costly(
                 charts.update(chart for chart, _ in request.raws)
     withdrawn: list[_Request] = []
     for name in library.names:
-        raws = before[name].raws - after[name].raws
-        positions = before[name].positions - after[name].positions
-        if not raws and not positions:
-            continue
         own = answered.get(Alias(*name).key(), ())
-        raws = {raw for raw in raws if raw[0] not in own}
-        positions = {at for at in positions if at[0] not in own}
-        if raws or positions:
-            titles = _titles(name, library)
-            withdrawn += _blamed(
-                titles, raws, positions, index, proposed, changed, library
-            )
+        lost = [
+            *(before[name].raws - after[name].raws),
+            *(before[name].positions - after[name].positions),
+        ]
+        if any(at[0] not in own for at in lost):
+            withdrawn += _blamed(_titles(name, library), index, proposed, changed)
     return withdrawn
 
 
@@ -705,25 +692,17 @@ def _titles(name: Name, library: _Library) -> list[Alias]:
 
 def _blamed(
     titles: list[Alias],
-    raws: set[Raw],
-    positions: set[Position],
     index: CatalogIndex,
     proposed: Catalog,
     changed: dict[str, _Group],
-    library: _Library,
 ) -> list[_Request]:
-    """The requests on the changed catalog songs behind a track's gain or loss:
-    those it now resolves to, or that link a song or position concerned."""
+    """The requests behind what a track gains or loses: those on the changed
+    catalog songs its titles resolve to. Else its own song or raw song is the
+    same, and what changed is a raw song of a name it goes by: linked by a
+    catalog song, that one is no longer found by its name."""
     found = {index.lookup(alias.artist, alias.title).catalog_song for alias in titles}
     songs = found & changed.keys()
-    for sid in changed:
-        song = proposed.songs[sid]
-        if any((link.chart, link.song) in raws for link in song.links) or (
-            positions and positions & library.positions(song)
-        ):
-            songs.add(sid)
     if not songs:
-        # Linking one of two songs of a name leaves the other to the fallback.
         keys = {alias.key() for alias in titles}
         for sid in found - {None}:
             song = proposed.songs[sid]
@@ -734,8 +713,8 @@ def _blamed(
             for sid in changed
             if any(link.key() in keys for link in proposed.songs[sid].links)
         }
-    # Only a changed song can change what a track gets, and those above are all
-    # the ways it can. Should one be missing, better no placement than a loss.
+    # A track's lookups depend on nothing else, so there is always one to blame.
+    # Were that wrong, no placement is better than a loss.
     return [
         request
         for sid, group in changed.items()
