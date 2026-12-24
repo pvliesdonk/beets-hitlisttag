@@ -1,5 +1,7 @@
 import json
+import logging
 import os
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -18,13 +20,17 @@ from mediafile import MediaFile, UnreadableFileError
 from . import curate
 from .acquire import acquire_chart
 from .catalog import (
+    BindReport,
     Catalog,
     CatalogError,
     CatalogIndex,
+    LinkState,
+    LiveChart,
     bind_links,
     catalog_path,
     check_catalog,
     live_charts,
+    placements_by_song,
     read_catalog,
     stray_catalog_files,
     write_catalog_file,
@@ -37,9 +43,20 @@ from .charts import (
     charts_field,
 )
 from .curate import CurationError
-from .dataset import DatasetError, read_dataset
+from .dataset import DatasetError, HitlistData, read_dataset
 from .generate import RunReport, build_chart, merge_charts, one_per_edition
 from .ingest import DiscoveryError, discover_ingestors
+from .lookup import SongLookupIndex
+from .seed import Scan, Track, scan, tag_positions
+from .seedfile import (
+    Entry,
+    SeedFileError,
+    placed_songs,
+    read_entries,
+    update,
+    write_entries,
+)
+from .seedplace import Placement, Waiting, propose
 from .variants import VARIANTS, resolve
 
 log = beets_logging.getLogger("beets.hitlisttag")
@@ -78,6 +95,138 @@ def _same_charts(raw: str, charts: ChartList) -> bool:
 def _listed(positions: list[int]) -> str:
     """Positions as collapsed ranges for the missing-report, or "none"."""
     return _collapse_range(positions) or "none"
+
+
+@dataclass
+class _Seeding:
+    """What one run of seeding proposes."""
+
+    found: Scan  # with the catalog as it was
+    catalog: Catalog
+    entries: list[Entry]  # marked as if ``catalog`` were written
+    placed: list[Placement]
+    waiting: list[Waiting]
+    settled: bool  # another run would find nothing more to place
+
+
+_SEED_ROUNDS = 10
+
+
+def _propose_seeding(
+    catalog: Catalog,
+    datasets: list[HitlistData],
+    live: dict[str, LiveChart],
+    report: BindReport,
+    entries: list[Entry],
+    tracks: list[Track],
+    hitlists: dict[str, list[str]],
+    variants: str,
+    log: logging.Logger,
+) -> _Seeding:
+    """Scan and place until the catalog stops changing: what one round places
+    can free something another one had to leave."""
+    raw = SongLookupIndex.from_datasets(datasets, log)
+    # Placing builds the same index again; its warnings have been given.
+    quiet = logging.Logger("quiet")
+    quiet.disabled = True
+    placements = placements_by_song(datasets)
+    names = {
+        (chart, sid): (song.artist, song.title)
+        for chart, data in live.items()
+        for sid, song in data.songs.items()
+    }
+    states = {id(state.link): state for state in report.all()}
+    first: Scan | None = None
+    # By entry: a later round may have to place one again.
+    placed: dict[tuple, Placement] = {}
+    for _ in range(_SEED_ROUNDS):
+        # Links added by an earlier round are bound; the others stay as they were.
+        bound = BindReport(
+            {
+                sid: [
+                    states.get(id(link)) or LinkState(sid, link, "bound")
+                    for link in song.links
+                ]
+                for sid, song in catalog.songs.items()
+            }
+        )
+        index = CatalogIndex(raw, catalog, placements, names, bound)
+        found = scan(tracks, live, index, hitlists, variants)
+        first = first or found
+        entries = update(entries, found.candidates, catalog, live)
+        proposal = propose(catalog, datasets, entries, tracks, variants, quiet, report)
+        for one in proposal.placed:
+            one.entry.placed = one.song  # keeps the entry in the next round
+            key = (one.artist, one.title, str(sorted(one.entry.charts.items())))
+            placed[key] = one
+        settled = proposal.catalog.songs == catalog.songs
+        catalog = proposal.catalog
+        if settled:
+            break
+    for one in proposal.waiting:
+        one.entry.reason = one.reason
+    return _Seeding(
+        first, catalog, entries, list(placed.values()), proposal.waiting, settled
+    )
+
+
+def _marked_by(
+    entries: list[Entry], catalog: Catalog, live: dict[str, LiveChart]
+) -> list[Entry]:
+    """The entries, with only the marks that ``catalog`` bears out."""
+    songs = iter(placed_songs([e for e in entries if e.placed], catalog, live))
+    return [replace(e, placed=next(songs)) if e.placed else e for e in entries]
+
+
+def _seed_lines(seeding: _Seeding, unreadable: list[str], file: Path) -> list[str]:
+    """The report of a seeding run: counts, and details only for problems."""
+
+    def count(n: int, one: str, many: str) -> str:
+        return f"{n:,} {one if n == 1 else many}"
+
+    found = seeding.found
+    answered = sum(one.by_answer for one in seeding.placed)
+    refused = sum(entry.answer is False for entry in seeding.entries)
+    blocked = [one for one in seeding.waiting if one.entry.answer is not None]
+    lines = [
+        f"Seeding from {count(found.tagged, 'tagged track', 'tagged tracks')}:",
+        f"  {count(found.matching, 'already matches', 'already match')}",
+        f"  {len(seeding.placed) - answered:,} placed by rule, {answered:,} by answer",
+        f"  {refused:,} answered no",
+        f"  {len(seeding.waiting) - len(blocked):,} waiting for an answer in {file}",
+    ]
+    if blocked:
+        answers = count(len(blocked), "answer", "answers")
+        lines.append(f"  {answers} can't be carried out yet:")
+    for one in blocked:
+        line = f"    {one.artist} - {one.title}: {one.reason}"
+        if one.merge:
+            line += f"; first run: beet chartscatalog merge {' '.join(one.merge)}"
+        lines.append(line)
+    if found.no_dataset:
+        charts = count(found.no_dataset.total(), "tagged chart", "tagged charts")
+        each = ", ".join(
+            f"{name} {n:,}" for name, n in sorted(found.no_dataset.items())
+        )
+        lines.append(f"  {charts} without a dataset: {each}")
+    for some, one, many in (
+        (
+            [f"{track} [{chart}]" for track, chart in found.no_song],
+            "tagged chart whose positions name no song",
+            "tagged charts whose positions name no song",
+        ),
+        (
+            found.unmatchable,
+            "track whose name matches nothing",
+            "tracks whose names match nothing",
+        ),
+        (unreadable, "tag can't be read", "tags can't be read"),
+    ):
+        if some:
+            lines.append(f"  {count(len(some), one, many)}: {', '.join(some)}")
+    if not seeding.settled:
+        lines.append("  more may be placed by running this again")
+    return lines
 
 
 class ChartListType(types.Type[ChartList, None]):
@@ -332,6 +481,7 @@ class HitlistTag(BeetsPlugin):
             "       %prog unlink @ID CHART:ID [-y]\n"
             "       %prog unalias @ID 'ARTIST - TITLE' [-y]\n"
             "       %prog drop @ID [-y]\n"
+            "       %prog seed FILE [-y]\n"
             "REF is CHART:ID (a raw song), @ID (a catalog song) or words to search"
         )
         cmd6.parser.add_option(
@@ -663,6 +813,7 @@ class HitlistTag(BeetsPlugin):
         "unlink",
         "unalias",
         "drop",
+        "seed",
     )
 
     def catalog_command(
@@ -684,6 +835,9 @@ class HitlistTag(BeetsPlugin):
             if rest:
                 raise ui.UserError("hitlisttag: chartscatalog check takes no arguments")
             self._catalog_check()
+            return
+        if action == "seed":
+            self._catalog_seed(lib, rest, bool(getattr(opts, "yes", False)))
             return
         path, datasets, catalog = self._catalog_inputs()
         report = bind_links(catalog, datasets, self._log)
@@ -804,7 +958,8 @@ class HitlistTag(BeetsPlugin):
                 songs.append(candidate.song)
         return raws, songs
 
-    def _apply(self, change, report, path, yes) -> None:
+    def _apply(self, change, report, path, yes, declined="nothing written") -> bool:
+        """Show the change, ask, and write it; whether it was written."""
         lines = list(change.lines)
         for state in report.with_state("rebound"):
             lines.append(
@@ -817,16 +972,108 @@ class HitlistTag(BeetsPlugin):
         # can't see them: a re-bind alone is still worth writing (#162 review).
         if not change.changed and not report.changed:
             ui.print_("nothing to change")
-            return
+            return False
         if not change.changed:
             ui.print_("nothing to change but the re-binds")
         if not yes and not ui.input_yn("Apply? (y/n)", require=True):
-            ui.print_("nothing written")
-            return
+            ui.print_(declined)
+            return False
         try:
             write_catalog_file(change.catalog, path, self._log)
         except CatalogError as err:
             raise ui.UserError(f"hitlisttag: {err}") from err
+        return True
+
+    def _catalog_seed(self, lib: Library, args: list[str], yes: bool) -> None:
+        """chartscatalog seed: propose catalog songs from the library's tags.
+        The proposals go to the review file before the prompt, their marks
+        after the catalog is written: a mark says what the catalog holds."""
+        if len(args) != 1:
+            raise ui.UserError(
+                "hitlisttag: chartscatalog seed takes one argument, the review file"
+            )
+        file = Path(args[0]).expanduser()
+        variants = self.variants
+        path, datasets, catalog = self._catalog_inputs()
+        if file.resolve().is_relative_to(path.parent.resolve()):
+            raise ui.UserError(
+                f"hitlisttag: {file}: the review file can't be in the dataset directory"
+            )
+        if not datasets:
+            raise ui.UserError(
+                f"hitlisttag: no chart data found under {path.parent}; "
+                "check dataset_dir and the dataset files' chart names"
+            )
+        try:
+            entries = read_entries(file)
+        except SeedFileError as err:
+            raise ui.UserError(f"hitlisttag: {err}") from err
+        hitlists = self.hitlists
+        tracks, unreadable = self._tagged_library(lib, hitlists)
+        report = bind_links(catalog, datasets, self._log)
+        live = live_charts(datasets)
+        seeding = _propose_seeding(
+            catalog,
+            datasets,
+            live,
+            report,
+            entries,
+            tracks,
+            hitlists,
+            variants,
+            self._log,
+        )
+        for one in seeding.placed:
+            self._log.debug(
+                "placed by {} in {}: {} - {} [{}]",
+                "answer" if one.by_answer else "rule",
+                one.song,
+                one.artist,
+                one.title,
+                ", ".join(f"{chart}:{raw}" for chart, raw in one.raws),
+            )
+        change = curate.Change(
+            seeding.catalog,
+            _seed_lines(seeding, unreadable, file),
+            seeding.catalog.songs != catalog.songs,
+        )
+        try:
+            write_entries(file, _marked_by(seeding.entries, catalog, live))
+        except SeedFileError as err:
+            raise ui.UserError(f"hitlisttag: {err}") from err
+        if not self._apply(change, report, path, yes, "the catalog is unchanged"):
+            return
+        try:
+            write_entries(file, _marked_by(seeding.entries, seeding.catalog, live))
+        except SeedFileError as err:
+            raise ui.UserError(
+                f"hitlisttag: the catalog is written, but the review file isn't "
+                f"marked: {err}"
+            ) from err
+
+    def _tagged_library(
+        self, lib: Library, hitlists: dict[str, list[str]]
+    ) -> tuple[list[Track], list[str]]:
+        """Every track with its tagged positions, and the tracks whose tag, or
+        a chart in it, can't be read."""
+        # From the table: a value that doesn't parse shows as no value at all.
+        with lib.transaction() as tx:
+            stored = dict(
+                tx.query(
+                    f"SELECT entity_id, value FROM {Item._flex_table} "
+                    "WHERE key = 'charts'"
+                )
+            )
+        tracks: list[Track] = []
+        unreadable: list[str] = []
+        for item in lib.items():
+            value = stored.get(item.id)
+            charts = CHARTLISTTYPE.from_sql(value)
+            tagged, unread = tag_positions(charts, hitlists)
+            tracks.append(Track(item.artist, item.title, tagged))
+            if unread or (value is not None and charts is None):
+                unreadable.append(f"{item.artist} - {item.title}")
+        return tracks, unreadable
 
     def _catalog_inputs(self):
         """The catalog's path, the strictly read datasets and the catalog; a
