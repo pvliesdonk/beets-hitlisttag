@@ -1359,3 +1359,71 @@ def test_a_waiting_answer_shows_what_is_wrong_with_it_alone(linked):
 
     assert _placed(result) == [BETA]
     assert _facts(result.waiting) == [(*COSTLY, LOSES, [])]
+
+
+@pytest.mark.parametrize(
+    "aliases, renamed, named, untagged",
+    [
+        # it finds the raw song by the name song 9 is shown by
+        ([], None, ("Shown", "Name 9"), ("Else", "Nothing")),
+        # by the name a link was made with
+        ([], ("Aa", "Xx"), ("Aa", "Old"), ("Else", "Nothing")),
+        # by its own shorter title, and song 9 by an alias or a linked name
+        ([EDIT], None, TUNE, EDIT),
+        ([], EDIT, TUNE, EDIT),
+    ],
+)
+def test_a_track_between_two_answers_holds_up_only_one(
+    aliases, renamed, named, untagged
+):
+    """Alpha takes a raw song from the track, which finds song 9 first. That is
+    no reason for Beta, on song 9, to wait."""
+    datasets = [
+        _chart("top40", ("3", "Else", "Nothing")),
+        _chart("top100", ("2", *named)),
+    ]
+    old = _chart("top2000", ("1", "Aa", "Old"))
+    now = _chart("top2000", ("1", *(renamed or ("Aa", "Old"))))
+    for chart in (old, now):  # still the same raw song by its source id
+        chart.editions[0].entries[0].source_ids["title"] = "7"
+    links = [("top40", "3"), *([("top2000", "1")] if renamed else [])]
+    catalog = _catalog([*datasets, old], ("9", aliases, links))
+    tracks = [_track(*untagged), _track(*ALPHA, top100=2), _track(*BETA, top40=3)]
+
+    result = _seed(
+        [*datasets, now], tracks, catalog, answers=dict.fromkeys([ALPHA, BETA], True)
+    )
+
+    assert _placed(result) == [BETA]
+    assert _waiting(result) == {ALPHA: LOSES}
+
+
+def test_an_answer_is_ruled_out_whatever_is_tried_beside_it():
+    """The refused edition gets song 5 by its shorter title, unless its full
+    one has a song of its own. Gamma's would be that, but Gamma waits."""
+    datasets = [
+        _chart(
+            "top40",
+            ("1", "Aa", "Xx"),
+            ("2", "Bb", "Yy"),
+            ("3", *EDIT),
+            ("4", "Cc", "Zz"),
+        ),
+        _chart("top100", ("5", "Dd", "Ww"), ("7", "Ee", "Vv")),
+    ]
+    gamma, delta = ("Gamma", "Three"), ("Delta", "Four")
+    tracks = [
+        _track(*TUNE, top40=1, top100=5),
+        _track(*ALPHA, top40=2, top100=5),
+        _track(*gamma, top40=3, top100=7),
+        _track(*delta, top40=4, top100=7),
+    ]
+    answers = dict.fromkeys([TUNE, ALPHA, gamma, delta], True)
+    refused = _entries(datasets, [_track(*EDIT, top100=5)], answers={EDIT: False})
+    entries = refused + _entries(datasets, tracks, answers=answers)
+
+    result = propose(EMPTY, datasets, entries, tracks, "recording", log)
+
+    assert _placed(result) == [ALPHA]
+    assert _waiting(result)[TUNE] == REFUSED
+    assert _waiting(result)[gamma] == _waiting(result)[delta] == JOINS

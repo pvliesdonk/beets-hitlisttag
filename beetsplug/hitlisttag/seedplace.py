@@ -386,21 +386,19 @@ class _Library:
 
     def ties(self, catalog: Catalog) -> Iterable[list[tuple]]:
         """What a lookup may go through from one to the other: the titles of a
-        track, the names a catalog song is known by, a name's raw songs."""
+        track, and the names a catalog song is known by."""
 
         def nodes(names: Iterable[Alias]) -> list[tuple]:
             return [("name", *key) for key in (n.key() for n in names) if all(key)]
 
         for name in self.names | self.refused:
             yield nodes(_titles(name, self))
-        for sid, song in catalog.songs.items():
-            links = [Alias(link.artist, link.title) for link in song.links]
-            known = [Alias(song.artist, song.title), *song.aliases, *links]
-            raws = [("raw", link.chart, link.song) for link in song.links]
-            yield [("song", sid), *nodes(known), *raws]
-        for chart, data in self.live.items():
-            for key, sids in data.by_key.items():
-                yield [("name", *key), *(("raw", chart, sid) for sid in sids)]
+        for song in catalog.songs.values():
+            links = [(link.artist, link.title) for link in song.links]
+            raws = [self._raw_names.get((ln.chart, ln.song)) for ln in song.links]
+            names = [(song.artist, song.title), *links, *filter(None, raws)]
+            known = [*song.aliases, *(Alias(*name) for name in names)]
+            yield nodes(known)
 
     def _held(self, index: CatalogIndex, artist: str, title: str) -> _Held:
         out = _Held(set(), set())
