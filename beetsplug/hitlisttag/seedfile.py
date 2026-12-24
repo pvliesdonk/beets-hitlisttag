@@ -3,7 +3,8 @@
 One YAML entry per candidate. A person or an agent edits ``answer`` and
 ``note``; answered and placed entries stay, so the file is the record of what
 seeding did and why. A song is written as ``"<raw id> Artist - Title"`` and
-compared by that name, because re-acquiring a chart may mint new ids.
+compared by that name, because re-acquiring a chart may mint new ids. The file
+is rewritten on each run, so it can't hold YAML comments.
 """
 
 from __future__ import annotations
@@ -11,7 +12,8 @@ from __future__ import annotations
 import os
 import stat
 import tempfile
-from collections.abc import Iterator, Mapping
+from collections import Counter
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -25,6 +27,7 @@ from .variants import shorter_titles
 
 _REQUIRED = ("artist", "title", "charts", "reason")
 _FIELDS = (*_REQUIRED, "answer", "note", "placed")
+_SAID_NO = "answered no before"
 
 
 class SeedFileError(Exception):
@@ -81,14 +84,66 @@ def read_entries(path: Path) -> list[Entry]:
     try:
         if not path.exists():
             return []
-        data = yaml.load(path.read_text(encoding="utf-8"), Loader=_Loader)
-    except (OSError, ValueError, yaml.YAMLError) as err:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, ValueError) as err:
         raise SeedFileError(f"{path}: cannot read the review file: {err}") from err
+    return _load(text, path)
+
+
+def _load(text: str, path: Path) -> list[Entry]:
+    try:
+        data = yaml.load(text, Loader=_Loader)
+    except (ValueError, yaml.YAMLError) as err:
+        raise SeedFileError(f"{path}: cannot read the review file: {err}") from err
+    _refuse_comments(text, path)
     if data is None:
         return []
     if not isinstance(data, list):
         raise SeedFileError(f"{path}: the review file must be a list of entries")
-    return [_parse(item, f"{path}: entry {n}") for n, item in enumerate(data, 1)]
+    entries: list[Entry] = []
+    answers: dict[tuple, object] = {}
+    for n, item in enumerate(data, 1):
+        entry = _parse(item, f"{path}: entry {n}")
+        entries.append(entry)
+        if entry.answer is None:
+            continue
+        # With the ids: an answer asked again after they were re-minted shows
+        # the same names as the old one.
+        shown = frozenset(
+            (chart, raw, _song_key(name))
+            for chart, songs in entry.charts.items()
+            for raw, name in songs
+        )
+        answer = entry.answer
+        if isinstance(answer, list):
+            answer = frozenset(answer)
+        if answers.setdefault((_name_key(entry), shown), answer) != answer:
+            raise SeedFileError(
+                f"{path}: entry {n} ({entry.artist} - {entry.title}) is in the "
+                f"file twice, with different answers"
+            )
+    return entries
+
+
+def _refuse_comments(text: str, path: Path) -> None:
+    """YAML drops a comment, so ``note: peaked at #3`` would lose its end."""
+    if "#" not in text:
+        return
+    end = 0
+    for token in yaml.scan(text, Loader=_Loader):
+        start = token.start_mark.index
+        # Comments lie between tokens, or after a block scalar's indicator.
+        hidden = text[end:start]
+        if isinstance(token, yaml.ScalarToken) and token.style in ("|", ">"):
+            hidden += text[start : token.end_mark.index].partition("\n")[0]
+        if "#" in hidden:
+            at = end + text[end:].index("#")
+            line = text.count("\n", 0, at) + 1
+            raise SeedFileError(
+                f"{path}: line {line}: YAML reads '#' as the start of a comment "
+                f"and drops the rest; put the text in quotes"
+            )
+        end = max(end, token.end_mark.index)
 
 
 def _parse(item: object, where: str) -> Entry:
@@ -165,8 +220,9 @@ def _parse_answer(
 def write_entries(path: Path, entries: list[Entry]) -> None:
     """Atomically replace ``path`` with ``entries``, in the file's own order.
     A file that already reads the same is left alone."""
+    entries = sorted(entries, key=_order)
     text = yaml.dump(
-        [_plain(entry) for entry in sorted(entries, key=_order)],
+        [_plain(entry) for entry in entries],
         Dumper=_Dumper,
         default_flow_style=None,
         sort_keys=False,
@@ -180,6 +236,10 @@ def write_entries(path: Path, entries: list[Entry]) -> None:
         exists = path.exists()
         if exists and path.read_bytes() == data:
             return
+        if _load(text, path) != entries:
+            raise SeedFileError(
+                f"{path}: not written: it would not read back as it was given"
+            )
         path.parent.mkdir(parents=True, exist_ok=True)
         mode = stat.S_IMODE(path.stat().st_mode) if exists else 0o644
         fd, tmp_name = tempfile.mkstemp(
@@ -192,7 +252,7 @@ def write_entries(path: Path, entries: list[Entry]) -> None:
             os.fsync(fh.fileno())
         os.chmod(tmp, mode)
         os.replace(tmp, path)
-    except OSError as err:
+    except (OSError, UnicodeError) as err:
         raise SeedFileError(f"{path}: cannot write the review file: {err}") from err
     finally:
         if tmp is not None:
@@ -237,11 +297,19 @@ def rebind(entry: Entry, live: Mapping[str, LiveChart]) -> dict[str, list[str]] 
     if one of them can't be told."""
     out: dict[str, list[str]] = {}
     for chart, songs in entry.charts.items():
-        ids = [_today(live.get(chart), raw, name) for raw, name in songs]
+        ids = _todays(live.get(chart), songs)
         if None in ids:
             return None
         out[chart] = ids
     return out
+
+
+def _todays(chart: LiveChart | None, songs: list[tuple[str, str]]) -> list:
+    """Each shown song's id today. Two that land on one id can't be told apart:
+    one of them is gone."""
+    ids = [_today(chart, raw, name) for raw, name in songs]
+    taken = Counter(sid for _, sid in set(zip(songs, ids, strict=True)))
+    return [None if taken[sid] > 1 else sid for sid in ids]
 
 
 def _today(chart: LiveChart | None, raw: str, name: str) -> str | None:
@@ -302,11 +370,15 @@ def _placed(
 ) -> str | None:
     holding: set[str | None] = set()
     for chart, songs in entry.charts.items():
-        for raw, name in songs:
+        todays = _todays(live.get(chart), songs)
+        for (raw, _), today in zip(songs, todays, strict=True):
             if isinstance(entry.answer, list) and (chart, raw) not in entry.answer:
                 continue
             # Without the chart's data the link can only be the recorded one.
-            today = _today(live[chart], raw, name) if chart in live else raw
+            # So for a placement made before its song was respelled: the link,
+            # and the name resolving to its song, show that it still holds.
+            if today is None and (chart not in live or entry.placed is not None):
+                today = raw
             holding.add(linked.get((chart, today)))
     if len(holding) != 1 or (sid := holding.pop()) is None:
         return None
@@ -332,22 +404,27 @@ def update(
     each candidate shows that none of those covers."""
     holders = _holders(catalog, live)
     kept: list[Entry] = []
-    open_notes: dict[tuple, str] = {}
+    unanswered: dict[tuple[str, str], list[Entry]] = {}
+    said_no: set[tuple[str, str]] = set()
     stale: dict[tuple[str, str], list[Entry]] = {}
     covered: dict[tuple[str, str], set[tuple]] = {}
     for entry in entries:
         if entry.placed is not None:
             entry = replace(entry, placed=_placed(entry, *holders, catalog, live))
+        if entry.answer is False or (entry.answer is None and entry.reason == _SAID_NO):
+            said_no.add(_name_key(entry))
         if entry.answer is None and entry.placed is None:
-            if entry.note is not None:
-                open_notes[_identity(entry)] = entry.note
+            unanswered.setdefault(_name_key(entry), []).append(entry)
             continue
         kept.append(entry)
         # An answer whose song was renamed can't be carried out: ask again.
         if entry.placed is None and _renamed(entry, live):
             stale.setdefault(_name_key(entry), []).append(entry)
         else:
-            covered.setdefault(_name_key(entry), set()).update(_shown(entry))
+            seen = covered.setdefault(_name_key(entry), set())
+            seen.update(_shown(entry))
+            if entry.placed is not None:
+                seen.update(_respelled(entry, live))
 
     new: dict[tuple, Entry] = {}
     for candidate in candidates:
@@ -370,10 +447,10 @@ def update(
         if held is not entry:
             _join(held, entry)
     for identity, entry in new.items():
-        olds = stale.get(identity[0], [])
-        entry.note = open_notes.get(identity) or _earlier(
-            [old for old in olds if old.charts.keys() & entry.charts.keys()]
-        )
+        name = identity[0]
+        if entry.reason == "clear" and name in said_no:
+            entry.reason = _SAID_NO
+        entry.note = _note(entry, unanswered.get(name, []), stale.get(name, []))
     return sorted(kept + list(new.values()), key=_order)
 
 
@@ -411,14 +488,57 @@ def _identity(entry: Entry) -> tuple:
     return (_name_key(entry), frozenset(_shown(entry)))
 
 
+def _respelled(entry: Entry, live: Mapping[str, LiveChart]) -> set[tuple]:
+    """A placement's songs under the names they have since taken."""
+    out = set()
+    for chart, songs in entry.charts.items():
+        data = live.get(chart)
+        if data is None:
+            continue
+        for (raw, _), today in zip(songs, _todays(data, songs), strict=True):
+            if today is None and raw in data.cited:
+                song = data.songs[raw]
+                out.add((chart, _song_key(f"{song.artist} - {song.title}")))
+    return out
+
+
 def _renamed(entry: Entry, live: Mapping[str, LiveChart]) -> bool:
     """Whether a song can no longer be told in a chart that is there. A chart
     without data says nothing about its songs."""
     return any(
-        chart in live and _today(live[chart], raw, name) is None
+        chart in live and None in _todays(live[chart], songs)
         for chart, songs in entry.charts.items()
-        for raw, name in songs
     )
+
+
+def _note(entry: Entry, unanswered: list[Entry], stale: list[Entry]) -> str | None:
+    """The note of the open entry showing the same songs. Without one, the
+    notes of the track's open entries sharing a chart or a song, and what was
+    answered before its songs changed. Both lists are the track's own."""
+    shown = _shown(entry)
+    same = [old for old in unanswered if _shown(old) == shown]
+    if any(old.note for old in same):
+        return _joined(old.note for old in same)
+    songs = {song for _, song in shown}
+    notes = [
+        old.note
+        for old in unanswered
+        if not same
+        and (
+            old.charts.keys() & entry.charts.keys()
+            or songs & {song for _, song in _shown(old)}
+        )
+    ]
+    before = [old for old in stale if old.charts.keys() & entry.charts.keys()]
+    return _joined([*notes, _earlier(before)])
+
+
+def _joined(notes: Iterable[str | None]) -> str | None:
+    """One note from several, each thing said once; a single one as it is."""
+    said = list(dict.fromkeys(note for note in notes if note))
+    if len(said) > 1:
+        said = list(dict.fromkeys(part for note in said for part in note.split(" / ")))
+    return " / ".join(said) or None
 
 
 def _earlier(entries: list[Entry]) -> str | None:

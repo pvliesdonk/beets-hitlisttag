@@ -187,11 +187,13 @@ TWO = {"top40": [("7", "PM Act - Tune"), ("8", "PM Act - Flip")]}
 
 def test_yes_needs_a_list_where_several_songs_fit(tmp_path):
     path = tmp_path / "seed.yaml"
-    write_entries(path, [_entry(TWO, answer=True)])
+    two = BASE.replace('Tune"]', 'Tune", "8 PM Act - Flip"]')
+
+    path.write_text(two.format(title="Tune", answer="yes"), "utf-8")
     with pytest.raises(SeedFileError, match=r"P\.M\. Act - Tune.*list"):
         read_entries(path)
 
-    write_entries(path, [_entry(TWO, answer=[("top40", "9")])])
+    path.write_text(two.format(title="Tune", answer="[top40:9]"), "utf-8")
     with pytest.raises(SeedFileError, match=r"P\.M\. Act - Tune.*top40:9"):
         read_entries(path)
 
@@ -385,3 +387,215 @@ def test_same_named_songs_of_two_candidates_are_listed_together():
 
     assert entry.charts == {"top40": [("7", "PM Act - Tune"), ("8", "PM Act - Tune!")]}
     assert entry.reason == "several songs fit"
+
+
+NOTED = BASE.format(title="Tune", answer="")
+
+
+@pytest.mark.parametrize(
+    "text, line",
+    [
+        (NOTED + "  note: peaked at #3 in 1999\n", 7),
+        (BASE.format(title="Tune", answer="yes # only if live"), 6),
+        (NOTED + "  note: | # really\n    text\n", 7),
+        (NOTED + "  note: |\n    text\n # after the block\n", 9),
+        ("# my list\n" + NOTED, 1),
+        (NOTED.replace("title: Tune", "title: Song #1"), 2),
+    ],
+)
+def test_a_comment_is_refused(tmp_path, text, line):
+    path = tmp_path / "seed.yaml"
+    path.write_text(text, encoding="utf-8")
+
+    with pytest.raises(SeedFileError, match=rf"line {line}\b.*quotes"):
+        read_entries(path)
+
+
+@pytest.mark.parametrize(
+    "written, note",
+    [
+        ('"peaked at #3"', "peaked at #3"),
+        ("'Åse # 1'", "Åse # 1"),
+        (
+            "|\n    peaked at #3\n    # still the note",
+            "peaked at #3\n# still the note\n",
+        ),
+        ("number#3", "number#3"),
+    ],
+)
+def test_a_hash_inside_a_value_is_read(tmp_path, written, note):
+    path = tmp_path / "seed.yaml"
+    path.write_text(NOTED + f"  note: {written}\n", encoding="utf-8")
+
+    (entry,) = read_entries(path)
+
+    assert entry.note == note
+
+
+def test_a_hash_the_writer_wrote_is_read_back(tmp_path):
+    path = tmp_path / "seed.yaml"
+    entry = _entry(title="Song #1", note="# 1\nand #2 " + "x " * 80)
+
+    write_entries(path, [entry])
+
+    assert read_entries(path) == [entry]
+
+
+def _twice(live, old, candidate, catalog=EMPTY):
+    """The new entries, which a second run must leave as they are."""
+    entries = update(old, [candidate], catalog, live)
+    assert update(entries, [candidate], catalog, live) == entries
+    return entries
+
+
+def test_a_note_follows_an_added_chart():
+    live = _live(top40=TOP40, top100=[("3", "PM Act", "Tune")])
+    old = [_entry(note="in doubt"), _entry(title="Flip", note="other track")]
+
+    (entry,) = _twice(live, old, _candidate({"top40": ["7"], "top100": ["3"]}))
+
+    assert entry.note == "in doubt"
+
+
+def test_a_note_follows_a_respelled_song():
+    live = _live(top40=[("7", "PM Act", "Tune Again")])
+    old = [_entry(note="in doubt")]
+
+    (entry,) = _twice(live, old, _candidate({"top40": ["7"]}))
+
+    assert entry.note == "in doubt"
+
+
+def test_notes_are_joined_without_repeats():
+    live = _live(top40=TOP40, top100=[("3", "PM Act", "Tune")])
+    old = [
+        _entry(note="one"),
+        _entry({"top100": [("3", "PM Act - Tune")]}, note="two"),
+        _entry({"top100": [("3", "PM Act - Old")]}, note="one"),
+    ]
+
+    (entry,) = _twice(live, old, _candidate({"top40": ["7"], "top100": ["3"]}))
+
+    assert entry.note == "one / two"
+
+
+@pytest.mark.parametrize("answer", [None, True])
+def test_respelled_song_keeps_a_placement_that_holds(answer):
+    live = _live(top40=[("7", "PM Act", "Tune Again")])
+    catalog = _catalog(("1", [("P.M. Act", "Tune")], [("top40", "7")]))
+    old = [_entry(answer=answer, note="checked", placed="@1", reason="clear")]
+
+    assert update(old, [], catalog, live) == old
+    assert rebind(old[0], live) is None
+    # not placed yet: the answer needs the song it was given for
+    assert placed_song(replace(old[0], placed=None), catalog, live) is None
+
+
+def test_respelled_song_after_a_no_is_not_clear():
+    live = _live(top40=[("7", "PM Act", "Tune Again")])
+    old = [_entry(answer=False)]
+
+    new, kept = _twice(live, old, _candidate({"top40": ["7"]}, "clear"))
+
+    assert (new.reason, kept) == ("answered no before", old[0])
+
+
+def test_new_chart_after_a_no_is_not_clear():
+    live = _live(top40=TOP40, top100=[("3", "PM Act", "Tune")])
+    old = [_entry(answer=False)]
+    candidate = _candidate({"top40": ["7"], "top100": ["3"]}, "clear")
+
+    new, _ = _twice(live, old, candidate)
+
+    assert new.charts == {"top100": [("3", "PM Act - Tune")]}
+    assert new.reason == "answered no before"
+
+
+def test_answered_no_before_outlasts_the_no():
+    live = _live(top40=TOP40)
+    old = [_entry(reason="answered no before")]
+
+    (entry,) = _twice(live, old, _candidate({"top40": ["7"]}, "clear"))
+    (other,) = _twice(live, old, _candidate({"top40": ["7"]}, "artist differs"))
+
+    assert entry.reason == "answered no before"
+    assert other.reason == "artist differs"
+
+
+def test_list_answer_does_not_move_to_the_other_song():
+    live = _live(top40=[("7", "PM Act", "Tune")])
+    charts = {"top40": [("7", "PM Act - Tune"), ("8", "PM Act - Tune!")]}
+    old = [_entry(charts, answer=[("top40", "8")])]
+
+    assert rebind(old[0], live) is None
+    new, kept = _twice(live, old, _candidate({"top40": ["7"]}))
+    assert new.charts == {"top40": [("7", "PM Act - Tune")]}
+    assert kept == old[0]
+
+
+def test_one_entry_answered_two_ways(tmp_path):
+    path = tmp_path / "seed.yaml"
+    second = BASE.format(title="TUNE", answer="no").replace("Act - Tune", "Act - tune")
+    path.write_text(BASE.format(title="Tune", answer="yes") + second, "utf-8")
+
+    with pytest.raises(SeedFileError, match=r"entry 2 \(P\.M\. Act - TUNE\)"):
+        read_entries(path)
+
+
+@pytest.mark.parametrize("second", ["yes", ""])
+def test_one_entry_twice_without_a_conflict(tmp_path, second):
+    path = tmp_path / "seed.yaml"
+    text = BASE.format(title="Tune", answer="yes")
+    path.write_text(text + BASE.format(title="Tune", answer=second), "utf-8")
+
+    assert len(read_entries(path)) == 2
+
+
+def test_answers_for_re_minted_ids_are_not_a_conflict(tmp_path):
+    path = tmp_path / "seed.yaml"
+    old = BASE.format(title="Tune", answer="yes")
+    path.write_text(old + old.replace('"7 ', '"70 ').replace("yes", "no"), "utf-8")
+
+    assert len(read_entries(path)) == 2
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        _entry({"top40": [("7 a", "PM Act - Tune")]}),
+        _entry({"top40": [("7", "A - B"), ("8", "C - D")]}, answer=True),
+    ],
+)
+def test_entries_that_would_read_back_differently_are_not_written(tmp_path, bad):
+    path = tmp_path / "seed.yaml"
+    write_entries(path, [_entry()])
+    before = path.read_bytes()
+
+    with pytest.raises(SeedFileError, match="seed.yaml"):
+        write_entries(path, [bad])
+
+    assert path.read_bytes() == before
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_placed_entry_covers_its_respelled_song():
+    live = _live(
+        top40=[("7", "PM Act", "Tune Again")], top100=[("3", "PM Act", "Tune")]
+    )
+    catalog = _catalog(("1", [("P.M. Act", "Tune")], [("top40", "7")]))
+    old = [_entry(placed="@1", reason="clear")]
+    candidate = _candidate({"top40": ["7"], "top100": ["3"]}, "clear")
+
+    new, kept = _twice(live, old, candidate, catalog)
+
+    assert kept == old[0]
+    assert new.charts == {"top100": [("3", "PM Act - Tune")]}
+
+
+def test_a_quoted_hash_after_accented_names_is_read(tmp_path):
+    path = tmp_path / "seed.yaml"
+    entries = [_entry(title="Åéîõüçñøæ 🎵 ÀÉ"), _entry(title="Song #1", note="#2")]
+
+    write_entries(path, entries)
+
+    assert sorted(read_entries(path), key=repr) == sorted(entries, key=repr)
