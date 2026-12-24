@@ -3,8 +3,9 @@
 The songs an entry stands for become links of one catalog song, and the
 track's name an alias. Answers are placed first, then what the rule calls
 clear. Entries that share a raw song or a name go to the same catalog song,
-so the order of the library never matters. A placement that would cost any
-track of the library a position is withdrawn.
+so the order of the library never matters. A placement is withdrawn when it
+would cost any track of the library a song or a position, or would give a
+track a song that an answer refused it.
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
+from itertools import combinations
 
 from .catalog import (
     Alias,
@@ -30,11 +32,12 @@ from .dataset import HitlistData, _id_sort_key
 from .generate import one_per_edition
 from .lookup import SongLookupIndex
 from .seed import Track
-from .seedfile import Entry, _holders, _name_key, _order, _placed, rebind
+from .seedfile import Entry, placed_songs, rebind
 from .variants import resolve, shorter_titles
 
 _JOINS = "joins separate songs"
 _LOSES = "another track would lose history"
+_REFUSED = "an answer rules this out"
 _GONE = "a song it shows can't be found today"
 _CONTRADICTS = "it has two different answers"
 _BROKEN = "a catalog link needs re-linking first"
@@ -43,7 +46,7 @@ _NAMELESS = "its name matches nothing"
 Raw = tuple[str, str]  # (chart, raw id)
 Name = tuple[str, str]  # (artist, title), as spelled or as match keys
 # (chart, the edition's axis values, position)
-Held = tuple[str, tuple[tuple[str, int], ...], int]
+Position = tuple[str, tuple[tuple[str, int], ...], int]
 
 
 @dataclass
@@ -53,6 +56,7 @@ class Placement:
     song: str  # the "@id" of the catalog song
     raws: list[Raw]
     by_answer: bool
+    entry: Entry
 
 
 @dataclass
@@ -61,11 +65,12 @@ class Waiting:
     title: str
     reason: str
     merge: list[str]  # the "@id"s to join first, or empty
+    entry: Entry
 
 
 @dataclass
 class Proposal:
-    """Both lists are in the review file's order. ``waiting`` holds every entry
+    """Both lists are sorted by name. ``waiting`` holds every entry
     that is neither placed nor answered ``no``."""
 
     catalog: Catalog
@@ -88,6 +93,9 @@ class _Request:
     def names(self) -> list[Alias]:
         return [Alias(self.entry.artist, title) for title in self.titles]
 
+    def wait(self, reason: str, merge: Iterable[str] = ()) -> None:
+        self.reason, self.merge = reason, list(merge)
+
 
 @dataclass(eq=False)
 class _Group:
@@ -96,9 +104,15 @@ class _Group:
     requests: list[_Request]
     target: str | None
 
-    def wait(self, reason: str, merge: Iterable[str] = ()) -> None:
-        for request in self.requests:
-            request.reason, request.merge = reason, list(merge)
+
+@dataclass
+class _Held:
+    """What a track gets: the positions ``chartsgen`` would write, and the raw
+    songs they come from. Songs sharing an entry have a position in common, so
+    neither tells the other."""
+
+    positions: set[Position]
+    raws: set[Raw]
 
 
 def propose(
@@ -108,18 +122,29 @@ def propose(
     tracks: list[Track],
     variants: str,
     log: logging.Logger,
+    report: BindReport | None = None,
 ) -> Proposal:
     """The catalog with every entry placed that can be. ``tracks`` is the whole
-    library, tagged or not; ``catalog``'s links are bound to the live data."""
-    entries = sorted(entries, key=_order)
+    library, tagged or not. ``catalog``'s links are bound to the live data;
+    ``report`` is what binding them said, if the caller has it."""
+    entries = sorted(entries, key=_by_name)
     live = live_charts(datasets)
-    holders = _holders(catalog, live)
+    named = _linked_names(catalog, live)
     todays = [rebind(entry, live) for entry in entries]
     contradicting = _contradicting(entries, todays)
+    refused = _refused(entries, contradicting, live)
+    # The file's marks may be older than the catalog, so they are not trusted.
+    songs = placed_songs(entries, catalog, live)
     results: list[Placement | Waiting | _Request] = []
-    for n, (entry, ids) in enumerate(zip(entries, todays, strict=True)):
-        # The file's mark may be older than the catalog, so it is not trusted.
-        held = _placed(entry, *holders, catalog, live)
+    for n, (entry, ids, held) in enumerate(zip(entries, todays, songs, strict=True)):
+        request = None
+        if ids is not None:
+            titles = [entry.title]
+            if variants != "strict":
+                titles += shorter_titles(entry.title, "recording")
+            request = _Request(entry, _chosen(entry, ids), titles)
+            if held and not _reaches(request, held[1:], catalog, live, named):
+                held = None
         if held is not None and entry.placed is not None:
             continue
         if n in contradicting:
@@ -128,33 +153,35 @@ def propose(
             continue
         elif entry.answer is None and entry.reason != "clear":
             results.append(_waiting(entry, entry.reason))
-        elif ids is None:
-            if held is None:
-                results.append(_waiting(entry, _GONE))
-            else:
-                results.append(_placement(entry, held, _recorded(entry)))
+        elif held is not None:
+            raws = _recorded(entry) if request is None else request.raws
+            results.append(_placement(entry, held, raws))
+        elif request is None:
+            results.append(_waiting(entry, _GONE))
         else:
-            titles = [entry.title]
-            if variants != "strict":
-                titles += shorter_titles(entry.title, "recording")
-            request = _Request(entry, _chosen(entry, ids), titles)
-            if held is not None and _reaches(
-                request, held[1:], catalog, live, holders[1]
+            # A shorter title that was refused one of these songs keeps out of
+            # it: the alias is then the full title.
+            if any(
+                refused.get(alias.key(), set()) & set(request.raws)
+                for alias in request.names()[1:]
             ):
-                results.append(_placement(entry, held, request.raws))
-                continue
+                request.titles = [entry.title]
             if not all(request.names()[-1].key()):
                 request.reason = _NAMELESS
             results.append(request)
 
     requests = [r for r in results if isinstance(r, _Request) and r.reason is None]
     if requests:
-        library = _Library(catalog, datasets, live, tracks, variants, log)
+        library = _Library(
+            catalog, datasets, live, tracks, entries, refused, variants, log, report
+        )
+        today = library.resolved(catalog)[1]
         for by_rule in (False, True):
             catalog = _place(
                 catalog,
                 [r for r in requests if (r.entry.answer is None) == by_rule],
                 library,
+                today,
                 by_rule,
             )
     placed: list[Placement] = []
@@ -169,12 +196,29 @@ def propose(
     return Proposal(catalog, placed, waiting)
 
 
+def _by_name(entry: Entry) -> tuple:
+    return (entry.artist, entry.title, sorted(entry.charts.items()))
+
+
+def _linked_names(
+    catalog: Catalog, live: Mapping[str, LiveChart]
+) -> dict[Name, set[str]]:
+    """The catalog songs linking a raw song of each name."""
+    named: dict[Name, set[str]] = {}
+    for sid, song in catalog.songs.items():
+        for link in song.links:
+            chart = live.get(link.chart)
+            if chart is not None and link.song in chart.songs:
+                named.setdefault(chart.name_key(link.song), set()).add(sid)
+    return named
+
+
 def _reaches(
     request: _Request,
     sid: str,
     catalog: Catalog,
     live: Mapping[str, LiveChart],
-    named: dict[Name, set[str]],
+    named: Mapping[Name, set[str]],
 ) -> bool:
     """Whether the track itself gets to the catalog song that holds its entry.
     The file goes by its shorter titles too, which doesn't help the track under
@@ -190,11 +234,13 @@ def _reaches(
 
 
 def _placement(entry: Entry, song: str, raws: list[Raw]) -> Placement:
-    return Placement(entry.artist, entry.title, song, raws, entry.answer is not None)
+    return Placement(
+        entry.artist, entry.title, song, raws, entry.answer is not None, entry
+    )
 
 
 def _waiting(entry: Entry, reason: str, merge: Iterable[str] = ()) -> Waiting:
-    return Waiting(entry.artist, entry.title, reason, list(merge))
+    return Waiting(entry.artist, entry.title, reason, list(merge), entry)
 
 
 def _recorded(entry: Entry) -> list[Raw]:
@@ -229,8 +275,40 @@ def _contradicting(
             continue
         shown = frozenset((chart, sid) for chart, sids in ids.items() for sid in sids)
         said = () if entry.answer is False else _chosen(entry, ids)
-        asked.setdefault((_name_key(entry), shown), {})[n] = frozenset(said)
+        asked.setdefault((_key(entry), shown), {})[n] = frozenset(said)
     return {n for said in asked.values() if len(set(said.values())) > 1 for n in said}
+
+
+def _key(entry: Entry) -> Name:
+    return Alias(entry.artist, entry.title).key()
+
+
+def _refused(
+    entries: list[Entry], contradicting: set[int], live: Mapping[str, LiveChart]
+) -> dict[Name, set[Raw]]:
+    """The songs each track name was refused: by a ``no``, or by a list that
+    leaves them out, unless another answer for the name chose them. Where the
+    answers contradict each other, none has chosen anything."""
+    refused: dict[Name, set[Raw]] = {}
+    chosen: dict[Name, set[Raw]] = {}
+    for n, entry in enumerate(entries):
+        if entry.answer is None:
+            continue
+        kept = set() if entry.answer is False else set(_recorded(entry))
+        for chart, songs in entry.charts.items():
+            for song in songs:
+                # One by one: a song that is gone doesn't free the others.
+                today = rebind(replace(entry, charts={chart: [song]}), live)
+                if today is None:
+                    continue
+                yes = (chart, song[0]) in kept and n not in contradicting
+                names = chosen if yes else refused
+                names.setdefault(_key(entry), set()).add((chart, today[chart][0]))
+    return {
+        name: left
+        for name, raws in refused.items()
+        if (left := raws - chosen.get(name, set()))
+    }
 
 
 class _Library:
@@ -243,31 +321,49 @@ class _Library:
         datasets: list[HitlistData],
         live: Mapping[str, LiveChart],
         tracks: list[Track],
+        entries: list[Entry],
+        refused: dict[Name, set[Raw]],
         variants: str,
         log: logging.Logger,
+        report: BindReport | None,
     ):
         self.live = live
         self._raw = SongLookupIndex.from_datasets(datasets, log)
         self.variants = variants
-        self._names = dict.fromkeys((track.artist, track.title) for track in tracks)
+        self.names = dict.fromkeys((track.artist, track.title) for track in tracks)
+        # A refusal holds for the name, also when its track is gone for now.
+        answered = [(entry.artist, entry.title) for entry in entries]
+        self.refused = {
+            name: refused[key]
+            for name in dict.fromkeys([*self.names, *answered])
+            if (key := Alias(*name).key()) in refused
+        }
         self._placements = placements_by_song(datasets)
         self._raw_names = {
             (chart, sid): (song.artist, song.title)
             for chart, data in live.items()
             for sid, song in data.songs.items()
         }
-        # Catalogs share their links, and a link made here is always bound.
-        self._states = {
-            id(state.link): state for state in bind_links(catalog, datasets, log).all()
+        # A lookup gives placements, not the raw songs they are of.
+        self._raw_of = {
+            id(p): raw for raw, held in self._placements.items() for p in held
         }
-        self._last: tuple[Catalog, CatalogIndex, dict[Name, set[Held]]] | None = None
+        for chart, data in live.items():
+            for key in data.by_key:
+                for sid, held in self._raw.songs_for(key).get(chart, {}).items():
+                    self._raw_of.update((id(p), (chart, sid)) for p in held)
+        if report is None:
+            report = bind_links(catalog, datasets, log)
+        # Catalogs share their links, and a link made here is always bound.
+        self._states = {id(state.link): state for state in report.all()}
+        self._last: tuple[Catalog, CatalogIndex, dict[Name, _Held]] | None = None
 
     def dangling(self, link: Link) -> bool:
         state = self._states.get(id(link))
         return state is not None and state.state == "dangling"
 
-    def resolved(self, catalog: Catalog) -> tuple[CatalogIndex, dict[Name, set[Held]]]:
-        """An index over ``catalog``, and the positions each track gets."""
+    def resolved(self, catalog: Catalog) -> tuple[CatalogIndex, dict[Name, _Held]]:
+        """An index over ``catalog``, and what each track gets from it."""
         if self._last is None or self._last[0] is not catalog:
             report = BindReport(
                 {
@@ -281,21 +377,24 @@ class _Library:
             index = CatalogIndex(
                 self._raw, catalog, self._placements, self._raw_names, report
             )
-            held = {name: self._held(index, *name) for name in self._names}
+            names = self.names | self.refused
+            held = {name: self._held(index, *name) for name in names}
             self._last = (catalog, index, held)
         return self._last[1:]
 
-    def _held(self, index: CatalogIndex, artist: str, title: str) -> set[Held]:
-        """The positions ``chartsgen`` would write."""
-        out: set[Held] = set()
+    def _held(self, index: CatalogIndex, artist: str, title: str) -> _Held:
+        out = _Held(set(), set())
         found = resolve(index, artist, title, self.variants).placements
         for chart, placements in found.items():
             if placements:
                 kept, _ = one_per_edition(sorted(placements[0].axes), placements)
-                out.update((chart, _edition(p.axes), p.position) for p in kept)
+                out.positions.update(
+                    (chart, _edition(p.axes), p.position) for p in kept
+                )
+                out.raws.update(self._raw_of[id(p)] for p in placements)
         return out
 
-    def positions(self, song: CatalogSong) -> set[Held]:
+    def positions(self, song: CatalogSong) -> set[Position]:
         """Every position of the raw songs a catalog song links."""
         return {
             (link.chart, _edition(p.axes), p.position)
@@ -309,49 +408,157 @@ def _edition(axes: dict[str, int]) -> tuple[tuple[str, int], ...]:
 
 
 def _place(
-    catalog: Catalog, requests: list[_Request], library: _Library, by_rule: bool
+    catalog: Catalog,
+    requests: list[_Request],
+    library: _Library,
+    today: dict[Name, _Held],
+    by_rule: bool,
 ) -> Catalog:
-    """``catalog`` with the requests that no track loses by. The others get
-    their reason to wait."""
-    groups = _groups(catalog, requests, library, by_rule)
-    if not groups:
-        return catalog
+    """``catalog`` with the requests that no track loses by and no answer rules
+    out. The others get their reason to wait."""
     before = library.resolved(catalog)[1]
-    # Each round withdraws a group, so this ends.
+    # Each round withdraws a request, so this ends.
     while True:
+        groups = _groups(catalog, requests, library, by_rule)
         proposed, changed = _build(catalog, groups, library)
         if not changed:
             return catalog
-        withdrawn = _costly(before, proposed, changed, library, by_rule)
+        reason = _REFUSED
+        withdrawn = _ruled_out(today, proposed, changed, library)
+        if not withdrawn:
+            reason = _LOSES
+            withdrawn = _costly(before, proposed, changed, library, by_rule)
         if not withdrawn:
             return proposed
-        for group in withdrawn:
-            group.wait(_LOSES)
-        groups = [group for group in groups if group not in withdrawn]
+        for request in withdrawn:
+            request.wait(reason)
+
+
+class _Touching:
+    """Which catalog songs the requests belong to, and what stands in the way."""
+
+    def __init__(self, catalog: Catalog, library: _Library):
+        self._catalog = catalog
+        self._live = library.live
+        self._owners: dict[tuple, set[str]] = {}
+        # A dangling link keeps its raw id from others, its chart from its song.
+        self._held: set[Raw] = set()
+        self._unbound: dict[str, set[str]] = {}
+        for sid, song in catalog.songs.items():
+            for alias in song.aliases:
+                self._owners.setdefault(("name", *alias.key()), set()).add(sid)
+            for link in song.links:
+                raw = (link.chart, link.song)
+                if library.dangling(link):
+                    self._held.add(raw)
+                    self._unbound.setdefault(sid, set()).add(link.chart)
+                    continue
+                key = self._live[link.chart].name_key(link.song)
+                self._owners.setdefault(("raw", *raw), set()).add(sid)
+                self._owners.setdefault(("name", *key), set()).add(sid)
+
+    def own(self, request: _Request) -> list[tuple]:
+        """The names and raw songs a request is itself about."""
+        keys = [alias.key() for alias in request.names()]
+        nodes = [("name", *key) for key in keys if all(key)]
+        return nodes + [("raw", *raw) for raw in request.raws]
+
+    def all(self, request: _Request) -> list[tuple]:
+        """Those, and the names of its raw songs."""
+        keys = [self._live[chart].name_key(sid) for chart, sid in request.raws]
+        return self.own(request) + [("name", *key) for key in keys if all(key)]
+
+    def songs(self, nodes: Iterable[tuple]) -> list[str]:
+        found = {sid for node in nodes for sid in self._owners.get(node, ())}
+        return sorted(found, key=_id_sort_key)
+
+    def target(self, requests: list[_Request]) -> str | None:
+        """The catalog song the requests belong to, if they reach just one."""
+        songs = self.songs(node for r in requests for node in self.all(r))
+        return songs[0] if len(songs) == 1 else None
+
+    def obstacle(
+        self, requests: list[_Request], vouched: set[frozenset[Raw]]
+    ) -> tuple[str, list[_Request]] | None:
+        """Why the requests can't go to one catalog song, and which of them are
+        in the way. ``vouched`` has the pairs of raw songs of one chart that an
+        answer lists together."""
+        reaching = {r: self.songs(self.all(r)) for r in requests}
+        songs = {sid for found in reaching.values() for sid in found}
+        if len(songs) > 1:
+            return _JOINS, [r for r in requests if reaching[r]]
+        unbound = {chart for sid in songs for chart in self._unbound.get(sid, ())}
+        raws = {raw for r in requests for raw in r.raws}
+        if stuck := {raw for raw in raws if raw in self._held or raw[0] in unbound}:
+            return _BROKEN, _holding(requests, stuck)
+        linked = {
+            (link.chart, link.song)
+            for sid in songs
+            for link in self._catalog.songs[sid].links
+        }
+        apart = {
+            raw
+            for pair in _pairs(raws | linked)
+            if pair not in vouched and not pair <= linked
+            for raw in pair - linked
+        }
+        return (_JOINS, _holding(requests, apart)) if apart else None
+
+
+def _holding(requests: list[_Request], raws: set[Raw]) -> list[_Request]:
+    return [request for request in requests if raws & set(request.raws)]
+
+
+def _pairs(raws: Iterable[Raw]) -> set[frozenset[Raw]]:
+    """Every two of the raw songs that are in one chart."""
+    return {
+        frozenset(two) for two in combinations(set(raws), 2) if two[0][0] == two[1][0]
+    }
 
 
 def _groups(
     catalog: Catalog, requests: list[_Request], library: _Library, by_rule: bool
 ) -> list[_Group]:
-    """The requests by the catalog song they belong to, without those that
-    can't be placed: they get their reason here."""
-    owners: dict[tuple, set[str]] = {}
-    # A dangling link keeps its raw id from others and its chart from its song.
-    held: set[Raw] = set()
-    unbound: dict[str | None, set[str]] = {}
-    for sid, song in catalog.songs.items():
-        for alias in song.aliases:
-            owners.setdefault(("name", *alias.key()), set()).add(sid)
-        for link in song.links:
-            raw = (link.chart, link.song)
-            if library.dangling(link):
-                held.add(raw)
-                unbound.setdefault(sid, set()).add(link.chart)
-                continue
-            owners.setdefault(("raw", *raw), set()).add(sid)
-            key = library.live[link.chart].name_key(link.song)
-            owners.setdefault(("name", *key), set()).add(sid)
+    """The requests that don't wait yet, by the catalog song they belong to.
+    Those that can't be placed get their reason here."""
+    touching = _Touching(catalog, library)
+    if by_rule:
+        groups = []
+        for together in _together(requests, touching):
+            target = touching.target(together)
+            obstacle = touching.obstacle(together, set())
+            if obstacle is None and _two_of_a_chart(catalog, target):
+                obstacle = _JOINS, together
+            if obstacle is None:
+                groups.append(_Group(together, target))
+            else:
+                # One bad tag may be behind it, and nothing says which.
+                for request in together:
+                    request.wait(obstacle[0])
+        return groups
+    # An answer may bring two songs together only by listing both. What can't
+    # be placed is taken out first by itself and then where answers meet, so
+    # that it doesn't hold up the rest or vouch for it.
+    while True:
+        waiting = [request for request in requests if request.reason is None]
+        vouched = {pair for request in waiting for pair in _pairs(request.raws)}
+        together = _together(waiting, touching)
+        for tried in ([[request] for request in waiting], together):
+            obstacles = [touching.obstacle(some, vouched) for some in tried]
+            if any(obstacles):
+                break
+        else:
+            return [_Group(some, touching.target(some)) for some in together]
+        for reason, culprits in filter(None, obstacles):
+            for request in culprits:
+                songs = touching.songs(touching.own(request))
+                joining = reason == _JOINS and len(songs) > 1
+                request.wait(reason, [f"@{sid}" for sid in songs] if joining else ())
 
+
+def _together(requests: list[_Request], touching: _Touching) -> list[list[_Request]]:
+    """The requests that don't wait yet, split into those that share a raw
+    song, a name or a catalog song, directly or through others."""
     parent: dict[tuple, tuple] = {}
 
     def root(node: tuple) -> tuple:
@@ -359,45 +566,20 @@ def _groups(
             parent[node] = node = parent[up]
         return node
 
+    requests = [request for request in requests if request.reason is None]
     for n, request in enumerate(requests):
-        keys = [alias.key() for alias in request.names()]
-        keys += [library.live[chart].name_key(sid) for chart, sid in request.raws]
-        nodes = [("name", *key) for key in keys if all(key)]
-        nodes += [("raw", *raw) for raw in request.raws]
-        nodes += [("song", sid) for node in nodes for sid in owners.get(node, ())]
-        for node in nodes:
+        nodes = touching.all(request)
+        for node in [*nodes, *(("song", sid) for sid in touching.songs(nodes))]:
             parent[root(node)] = root(("request", n))
-
     members: dict[tuple, list[_Request]] = {}
     for n, request in enumerate(requests):
         members.setdefault(root(("request", n)), []).append(request)
-    touched: dict[tuple, list[str]] = {}
-    for sid in sorted(catalog.songs, key=_id_sort_key):
-        if ("song", sid) in parent:
-            touched.setdefault(root(("song", sid)), []).append(sid)
-
-    groups = []
-    for top, together in members.items():
-        songs = touched.get(top, [])
-        group = _Group(together, songs[0] if songs else None)
-        raws = {raw for request in together for raw in request.raws}
-        charts = {chart for chart, _ in raws}
-        if len(songs) > 1:
-            # A merge is only worth proposing where someone vouched for it.
-            group.wait(_JOINS, () if by_rule else [f"@{sid}" for sid in songs])
-        elif raws & held or charts & unbound.get(group.target, set()):
-            group.wait(_BROKEN)
-        elif by_rule and _two_of_a_chart(catalog, group.target, raws):
-            group.wait(_JOINS)
-        else:
-            groups.append(group)
-    return groups
+    return list(members.values())
 
 
-def _two_of_a_chart(catalog: Catalog, target: str | None, raws: set[Raw]) -> bool:
-    links = catalog.songs[target].links if target is not None else ()
-    raws = raws | {(link.chart, link.song) for link in links}
-    return len({chart for chart, _ in raws}) < len(raws)
+def _two_of_a_chart(catalog: Catalog, sid: str | None) -> bool:
+    links = catalog.songs[sid].links if sid is not None else ()
+    return bool(_pairs((link.chart, link.song) for link in links))
 
 
 def _build(
@@ -456,42 +638,107 @@ def _aliases(
             yield alias
 
 
+def _ruled_out(
+    today: dict[Name, _Held],
+    proposed: Catalog,
+    changed: dict[str, _Group],
+    library: _Library,
+) -> list[_Request]:
+    """The requests that give a track name a song it was refused. One that it
+    gets today already is no news."""
+    index, after = library.resolved(proposed)
+    withdrawn: list[_Request] = []
+    for name, refused in library.refused.items():
+        gained = (after[name].raws - today[name].raws) & refused
+        if not gained:
+            continue
+        titles = _titles(name, library)
+        group = _blamed(titles, gained, set(), index, proposed, changed, library)
+        # What gives the track its name is enough, where there is such a thing:
+        # the song itself may be right for the others.
+        keys = {alias.key() for alias in titles}
+        naming = [r for r in group if keys & {alias.key() for alias in r.names()}]
+        withdrawn += naming or group
+    return withdrawn
+
+
 def _costly(
-    before: dict[Name, set[Held]],
+    before: dict[Name, _Held],
     proposed: Catalog,
     changed: dict[str, _Group],
     library: _Library,
     by_rule: bool,
-) -> list[_Group]:
-    """The groups that cost a track a position it had before."""
+) -> list[_Request]:
+    """The requests on a catalog song that costs a track a song or a position
+    it had before."""
     index, after = library.resolved(proposed)
     # An answer may give its own track another song, in the charts it is about.
     answered: dict[Name, set[str]] = {}
     if not by_rule:
         for group in changed.values():
             for request in group.requests:
-                charts = answered.setdefault(_name_key(request.entry), set())
+                charts = answered.setdefault(_key(request.entry), set())
                 charts.update(chart for chart, _ in request.raws)
-    losses: dict[Name, set[Held]] = {}
-    for name, held in before.items():
-        if lost := held - after[name]:
-            own = answered.get(Alias(*name).key(), ())
-            if lost := {at for at in lost if at[0] not in own}:
-                losses[name] = lost
-    if not losses:
-        return []
-    holders: dict[Held, set[str]] = {}
+    withdrawn: list[_Request] = []
+    for name in library.names:
+        raws = before[name].raws - after[name].raws
+        positions = before[name].positions - after[name].positions
+        if not raws and not positions:
+            continue
+        own = answered.get(Alias(*name).key(), ())
+        raws = {raw for raw in raws if raw[0] not in own}
+        positions = {at for at in positions if at[0] not in own}
+        if raws or positions:
+            titles = _titles(name, library)
+            withdrawn += _blamed(
+                titles, raws, positions, index, proposed, changed, library
+            )
+    return withdrawn
+
+
+def _titles(name: Name, library: _Library) -> list[Alias]:
+    """The names a track is looked up by."""
+    artist, title = name
+    titles = [title, *shorter_titles(title, library.variants)]
+    return [Alias(artist, known) for known in titles]
+
+
+def _blamed(
+    titles: list[Alias],
+    raws: set[Raw],
+    positions: set[Position],
+    index: CatalogIndex,
+    proposed: Catalog,
+    changed: dict[str, _Group],
+    library: _Library,
+) -> list[_Request]:
+    """The requests on the changed catalog songs behind a track's gain or loss:
+    those it now resolves to, or that link a song or position concerned."""
+    found = {index.lookup(alias.artist, alias.title).catalog_song for alias in titles}
+    songs = found & changed.keys()
     for sid in changed:
-        for at in library.positions(proposed.songs[sid]):
-            holders.setdefault(at, set()).add(sid)
-    blamed: set[str] = set()
-    for (artist, title), lost in losses.items():
+        song = proposed.songs[sid]
+        if any((link.chart, link.song) in raws for link in song.links) or (
+            positions and positions & library.positions(song)
+        ):
+            songs.add(sid)
+    if not songs:
+        # Linking one of two songs of a name leaves the other to the fallback.
+        keys = {alias.key() for alias in titles}
+        for sid in found - {None}:
+            song = proposed.songs[sid]
+            keys.add(Alias(song.artist, song.title).key())
+            keys.update(known.key() for known in (*song.aliases, *song.links))
         songs = {
-            index.lookup(artist, known).catalog_song
-            for known in (title, *shorter_titles(title, library.variants))
+            sid
+            for sid in changed
+            if any(link.key() in keys for link in proposed.songs[sid].links)
         }
-        songs.update(sid for at in lost for sid in holders.get(at, ()))
-        if not songs & changed.keys():
-            return list(changed.values())  # rather none than a loss
-        blamed |= songs & changed.keys()
-    return [group for sid, group in changed.items() if sid in blamed]
+    # Only a changed song can change what a track gets, and those above are all
+    # the ways it can. Should one be missing, better no placement than a loss.
+    return [
+        request
+        for sid, group in changed.items()
+        if sid in songs or not songs
+        for request in group.requests
+    ]

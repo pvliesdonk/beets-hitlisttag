@@ -21,6 +21,7 @@ from beetsplug.hitlisttag.seedfile import (
     Entry,
     SeedFileError,
     placed_song,
+    placed_songs,
     read_entries,
     rebind,
     update,
@@ -282,6 +283,13 @@ def test_placed_song_needs_the_name_and_every_listed_song():
     assert placed_song(_entry(title="Tune (radio edit)"), one, live) == "@1"
     linked = _catalog(("1", [], [("top40", "7")]))
     assert placed_song(_entry(artist="PM Act"), linked, live) == "@1"
+
+
+def test_placed_songs_answers_for_every_entry():
+    live = _live(top40=TOP40)
+    catalog = _catalog(("1", [("P.M. Act", "Tune")], [("top40", "7")]))
+
+    assert placed_songs([_entry(), _entry(TWO)], catalog, live) == ["@1", None]
 
 
 def test_answer_survives_new_ids():

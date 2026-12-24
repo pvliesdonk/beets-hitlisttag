@@ -23,7 +23,7 @@ from beetsplug.hitlisttag.dataset import Edition, HitlistData, Song
 from beetsplug.hitlisttag.dataset import Entry as ChartEntry
 from beetsplug.hitlisttag.seed import Track, scan
 from beetsplug.hitlisttag.seedfile import update
-from beetsplug.hitlisttag.seedplace import Placement, Waiting, propose
+from beetsplug.hitlisttag.seedplace import propose as _propose
 from beetsplug.hitlisttag.variants import resolve
 
 log = logging.getLogger("test.seedplace")
@@ -32,6 +32,7 @@ HITLISTS = {"top40": ["year"], "top100": ["year"]}
 EMPTY = Catalog({}, Path("mem"))
 JOINS = "joins separate songs"
 LOSES = "another track would lose history"
+REFUSED = "an answer rules this out"
 
 
 def _chart(chart, *raws):
@@ -92,6 +93,33 @@ def _seed(datasets, tracks, catalog=EMPTY, variants="recording", answers=None):
     return propose(catalog, datasets, entries, tracks, variants, log)
 
 
+def propose(catalog, datasets, entries, tracks, variants, log, **kwargs):
+    """The real thing, checked for what holds of every proposal."""
+    result = _propose(catalog, datasets, entries, tracks, variants, log, **kwargs)
+    for placement in result.placed:
+        after = _positions(datasets, result.catalog, placement, variants)
+        for chart, tagged in _tagged(datasets, placement.raws).items():
+            assert tagged <= after[chart], placement
+    for one in [*result.placed, *result.waiting]:
+        assert (one.artist, one.title) == (one.entry.artist, one.entry.title)
+        assert any(one.entry is entry for entry in entries)
+    return result
+
+
+def _tagged(datasets, raws):
+    out = {}
+    for chart, raw in raws:
+        placements = live_charts(datasets)[chart].placements[raw]
+        at = {((axes["year"],), position) for axes, position in placements}
+        out.setdefault(chart, set()).update(at)
+    return out
+
+
+def _facts(results):
+    """Placements or waiting entries without the entry they are about."""
+    return [tuple(v for k, v in vars(one).items() if k != "entry") for one in results]
+
+
 def _songs(proposal):
     """id -> ([aliases], [links])"""
     return {
@@ -127,8 +155,8 @@ def test_clear_candidate_becomes_a_song(variants, alias):
     assert _songs(result) == {"1": ([("P.M. Act", alias)], raws)}
     song = result.catalog.songs["1"]
     assert (song.artist, song.title) == ("PM Act", "Tune")
-    assert result.placed == [
-        Placement("P.M. Act", "Tune (radio edit)", "@1", raws, False)
+    assert _facts(result.placed) == [
+        ("P.M. Act", "Tune (radio edit)", "@1", raws, False)
     ]
     assert result.waiting == []
     assert result.catalog.next_id == 2
@@ -239,7 +267,7 @@ def test_clear_candidate_between_two_catalog_songs_waits():
 
     result = _seed(datasets, [_track("P.M. Act", "Tune", top40=7, top100=3)], catalog)
 
-    assert result.waiting == [Waiting("P.M. Act", "Tune", JOINS, [])]
+    assert _facts(result.waiting) == [("P.M. Act", "Tune", JOINS, [])]
     assert result.catalog is catalog
 
 
@@ -254,7 +282,7 @@ def test_list_answer_may_link_two_raw_songs_of_one_chart():
     result = _seed(MEDLEY, [track], answers={("P.M. Act", "Tune / Flip"): refs})
 
     assert _songs(result) == {"1": ([("P.M. Act", "Tune / Flip")], refs)}
-    assert result.placed == [Placement("P.M. Act", "Tune / Flip", "@1", refs, True)]
+    assert _facts(result.placed) == [("P.M. Act", "Tune / Flip", "@1", refs, True)]
 
 
 def test_list_answer_links_only_the_songs_it_names_under_todays_ids():
@@ -307,7 +335,7 @@ def test_yes_touching_two_catalog_songs_waits():
 
     result = _seed(datasets, tracks, catalog, answers={("P.M. Act", "Tune"): True})
 
-    assert result.waiting == [Waiting("P.M. Act", "Tune", JOINS, ["@1", "@2"])]
+    assert _facts(result.waiting) == [("P.M. Act", "Tune", JOINS, ["@1", "@2"])]
     assert _placed(result) == [("Q.R. Act", "Song")]
     assert list(result.catalog.songs) == ["2", "1", "3"]
 
@@ -355,7 +383,7 @@ def test_untagged_track_keeps_its_history(answer):
 
     assert before == {"top40": {((1990,), 2)}}
     assert result.placed == []
-    assert result.waiting == [Waiting(*edit, LOSES, [])]
+    assert _facts(result.waiting) == [(*edit, LOSES, [])]
     assert result.catalog is EMPTY
 
 
@@ -531,7 +559,7 @@ def test_unanswered_entries_that_are_not_clear_wait_with_their_reason(reason):
         EMPTY, MEDLEY, [replace(entry, reason=reason)], [track], "recording", log
     )
 
-    assert result.waiting == [Waiting("P.M. Act", "Tune", reason, [])]
+    assert _facts(result.waiting) == [("P.M. Act", "Tune", reason, [])]
     assert result.catalog is EMPTY
 
 
@@ -549,10 +577,10 @@ def test_a_second_run_changes_nothing():
     assert (again.placed, again.waiting) == ([], [])
     assert again.catalog is first.catalog
     # Placed, though the file was never marked: reported, so it can be.
-    assert unmarked.placed == first.placed
+    assert _facts(unmarked.placed) == _facts(first.placed)
     assert unmarked.catalog is first.catalog
     # A mark the catalog doesn't bear out says nothing.
-    assert fresh.placed == first.placed
+    assert _facts(fresh.placed) == _facts(first.placed)
 
 
 def test_strict_track_known_by_a_shorter_title_still_gets_an_alias():
@@ -614,6 +642,7 @@ def test_a_name_that_matches_nothing_waits():
 
 
 def test_placed_tracks_get_at_least_the_tag():
+    """``propose`` above checks it for every other library of this file."""
     raws = [
         ("1", "PM Act", "Tune"),
         ("2", "QR Act", "Song"),
@@ -722,3 +751,338 @@ def test_loss_of_another_catalog_song_withdraws_the_one_that_took_the_link():
 
     assert _waiting(result) == {("Shown feat. X", "Name 9"): LOSES}
     assert _placed(result) == [("Q.R. Act", "Song")]
+
+
+ALPHA, BETA = ("Alpha", "One"), ("Beta", "Two")
+TUNE, EDIT = ("P.M. Act", "Tune"), ("P.M. Act", "Tune (radio edit)")
+SAME_NAME = [_chart("top40", ("1", "PM Act", "Tune"), ("2", "PM Act", "Tune"))]
+TWO_NAMES = [_chart("top40", ("1", "Aa", "Xx"), ("2", "Bb", "Yy"))]
+
+
+@pytest.mark.parametrize(
+    "datasets, names, linked",
+    [
+        # equally named raw songs answered for two tracks
+        (SAME_NAME, (ALPHA, BETA), []),
+        # two editions that share the shorter title
+        (TWO_NAMES, (TUNE, EDIT), []),
+        # and where each has its own catalog song
+        (SAME_NAME, (ALPHA, BETA), ["1", "2"]),
+        (TWO_NAMES, (TUNE, EDIT), ["1", "2"]),
+    ],
+)
+def test_answers_do_not_join_songs_together(datasets, names, linked):
+    catalog = _catalog(datasets, *((sid, [], [("top40", sid)]) for sid in linked))
+    tracks = [_track(*name, top40=n) for n, name in enumerate(names, 1)]
+
+    result = _seed(datasets, tracks, catalog, answers=dict.fromkeys(names, True))
+
+    assert _facts(result.waiting) == [(*name, JOINS, []) for name in names]
+    assert result.catalog is catalog
+
+
+@pytest.mark.parametrize("name", [BETA, ("PM Act", "Tune")])
+def test_yes_does_not_join_a_second_raw_song_to_a_catalog_song(name):
+    """Song 2 is spelled like the linked song 1, or the track is."""
+    datasets = (
+        SAME_NAME
+        if name == BETA
+        else [_chart("top40", ("1", "PM Act", "Tune"), ("2", "Else", "Nothing"))]
+    )
+    catalog = _catalog(datasets, ("1", [], [("top40", "1")]))
+
+    result = _seed(datasets, [_track(*name, top40=2)], catalog, answers={name: True})
+
+    assert _facts(result.waiting) == [(*name, JOINS, [])]
+
+
+@pytest.mark.parametrize("linked", [[], ["1"], ["1", "2"]])
+def test_an_answer_listing_both_songs_joins_them_for_other_answers(linked):
+    links = [("top40", sid) for sid in linked]
+    catalog = _catalog(TWO_NAMES, ("1", [], links)) if links else EMPTY
+    entries = _entries(TWO_NAMES, [_track(*ALPHA, top40="1 2"), _track(*BETA, top40=2)])
+    both = [("top40", "1"), ("top40", "2")]
+    entries = [
+        replace(e, answer=both if e.artist == "Alpha" else True) for e in entries
+    ]
+
+    result = propose(catalog, TWO_NAMES, entries, [], "recording", log)
+
+    assert _placed(result) == [ALPHA, BETA]
+    assert _songs(result)["1"][1] == both
+
+
+def test_a_blocked_answer_does_not_vouch_for_a_join():
+    datasets = [
+        _chart("top40", ("1", "Aa", "Xx"), ("2", "Aa", "Xx")),
+        _chart("top100", ("3", "Cc", "Zz"), ("4", "Dd", "Ww")),
+    ]
+    catalog = _catalog(
+        datasets, ("1", [], [("top100", "3")]), ("2", [], [("top100", "4")])
+    )
+    both = [("top40", "1"), ("top40", "2")]
+    listing = _track("List", "All", top40="1 2", top100="3 4")
+    tracks = [_track(*ALPHA, top40=1), _track(*BETA, top40=2), listing]
+    answers = {
+        ALPHA: True,
+        BETA: True,
+        ("List", "All"): [*both, ("top100", "3"), ("top100", "4")],
+    }
+
+    result = _seed(datasets, tracks, catalog, answers=answers)
+
+    assert [(w.reason, w.merge) for w in result.waiting] == [
+        (JOINS, []),
+        (JOINS, []),
+        (JOINS, ["@1", "@2"]),
+    ]
+
+
+def test_a_blocked_answer_does_not_block_its_neighbours():
+    datasets = [
+        _chart("top40", ("7", "PM Act", "Tune")),
+        _chart("top100", ("3", "PM Act", "Other")),
+    ]
+    catalog = _catalog(
+        datasets, ("1", [], [("top40", "7")]), ("2", [], [("top100", "3")])
+    )
+    tracks = [_track(*ALPHA, top40=7), _track(*BETA, top40=7, top100=3)]
+
+    result = _seed(datasets, tracks, catalog, answers={ALPHA: True, BETA: True})
+
+    assert _placed(result) == [ALPHA]
+    assert _facts(result.waiting) == [(*BETA, JOINS, ["@1", "@2"])]
+
+
+def test_only_the_answers_that_meet_wait():
+    """Gamma shares a song with Alpha, but not one that is in dispute."""
+    datasets = [*SAME_NAME, _chart("top100", ("3", "Cc", "Zz"))]
+    gamma = ("Gamma", "Three")
+    tracks = [
+        _track(*ALPHA, top40=1, top100=3),
+        _track(*BETA, top40=2),
+        _track(*gamma, top100=3),
+    ]
+
+    result = _seed(datasets, tracks, answers=dict.fromkeys([ALPHA, BETA, gamma], True))
+
+    assert _placed(result) == [gamma]
+    assert _waiting(result) == {ALPHA: JOINS, BETA: JOINS}
+
+
+ONE = [_chart("top40", ("1", "PM Act", "Tune"), ("5", "QR Act", "Song"))]
+
+
+@pytest.mark.parametrize("answer", [None, True])
+def test_no_for_the_shorter_title_leaves_the_alias_its_suffix(answer):
+    tracks = [_track(*TUNE, top40=1), _track(*EDIT, top40=1)]
+
+    result = _seed(ONE, tracks, answers={TUNE: False, EDIT: answer})
+
+    assert _songs(result) == {"1": ([EDIT], [("top40", "1")])}
+    assert _positions(ONE, result.catalog, tracks[0]) == {}
+
+
+def test_no_for_an_edition_is_not_undone_by_the_shorter_title():
+    """The edition would fall back to the shorter title's alias. Another
+    spelling of the song costs nothing, so it is placed."""
+    other = ("PM Act & X", "Tune")
+    tracks = [
+        _track(*EDIT, top40=1),
+        _track(*TUNE, top40=1),
+        _track(*other, top40=1),
+    ]
+
+    result = _seed(ONE, tracks, answers={EDIT: False})
+
+    assert _waiting(result) == {TUNE: REFUSED}
+    assert _placed(result) == [other]
+    assert _positions(ONE, result.catalog, tracks[0]) == {}
+
+
+@pytest.mark.parametrize("tracked", [True, False])
+def test_no_is_not_undone_by_a_raw_songs_name(tracked):
+    """Also where the refused track is no longer in the library."""
+    datasets = [
+        _chart("top40", ("1", "PM Act", "Tune")),
+        _chart("top100", ("3", "P M Act", "Tune"), ("5", "QR Act", "Song")),
+    ]
+    no = _track("PM Act", "Tune", top100=3)
+    song = _track("Q.R. Act", "Song", top100=5)
+    tracks = [no, _track(*TUNE, top40=1, top100=3), song]
+    entries = _entries(datasets, tracks, answers={("PM Act", "Tune"): False})
+
+    result = propose(
+        EMPTY, datasets, entries, tracks if tracked else tracks[1:], "recording", log
+    )
+
+    assert _waiting(result) == {TUNE: REFUSED}
+    assert _placed(result) == [("Q.R. Act", "Song")]
+
+
+def test_list_answer_does_not_get_the_song_it_left_out():
+    """Another answer puts it in the same catalog song; that one is placed."""
+    datasets = [
+        _chart("top40", ("1", "PM Act", "Tune")),
+        _chart("top100", ("3", "PM Act", "Flop")),
+    ]
+    tracks = [
+        _track(*ALPHA, top40=1, top100=3),
+        _track(*BETA, top40=1, top100=3),
+    ]
+
+    result = _seed(datasets, tracks, answers={ALPHA: [("top40", "1")], BETA: True})
+
+    assert _placed(result) == [BETA]
+    assert _waiting(result) == {ALPHA: REFUSED}
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_an_answer_whose_song_brings_a_refused_one_waits(split):
+    """The refused raw song has the chosen one's name, so the fallback finds
+    it. The refusal is a list that leaves it out, or a ``no`` of its own."""
+    datasets = [
+        _chart("top40", ("1", "PM Act", "Tune")),
+        _chart("top100", ("3", "PM Act", "Tune")),
+    ]
+    track = _track(*ALPHA, top40=1, top100=3)
+    if split:
+        entries = [
+            *_entries(datasets, [_track(*ALPHA, top40=1)], answers={ALPHA: True}),
+            *_entries(datasets, [_track(*ALPHA, top100=3)], answers={ALPHA: False}),
+        ]
+    else:
+        entries = _entries(datasets, [track], answers={ALPHA: [("top40", "1")]})
+    entries += _entries(datasets, [_track(*BETA, top40=1)], answers={BETA: True})
+
+    result = propose(EMPTY, datasets, entries, [track], "recording", log)
+
+    assert _placed(result) == [BETA]
+    assert _waiting(result) == {ALPHA: REFUSED}
+
+
+def test_a_song_another_answer_chose_is_not_refused():
+    datasets = [
+        _chart("top40", ("1", "PM Act", "Tune")),
+        _chart("top100", ("3", "PM Act", "Flop")),
+    ]
+    both, one = _track(*ALPHA, top40=1, top100=3), _track(*ALPHA, top100=3)
+    entries = [
+        *_entries(datasets, [both], answers={ALPHA: [("top40", "1")]}),
+        *_entries(datasets, [one], answers={ALPHA: True}),
+    ]
+
+    result = propose(EMPTY, datasets, entries, [both], "recording", log)
+
+    assert _placed(result) == [ALPHA, ALPHA]
+
+
+def test_a_refused_song_the_track_has_today_blocks_nothing():
+    track, other = _track("PM Act", "Tune", top40=1), ("PM Act & X", "Tune")
+    (entry,) = _entries(ONE, [_track(*other, top40=1)])
+    no = replace(entry, artist="PM Act", answer=False)
+
+    result = propose(EMPTY, ONE, [no, entry], [track], "recording", log)
+
+    assert _placed(result) == [other]
+
+
+def test_refused_song_no_longer_ambiguous_is_not_gained():
+    """Song 9's name fits two raw songs, so it finds neither, until one of them
+    is linked elsewhere."""
+    datasets = [
+        _chart(
+            "top40",
+            ("1", "Shown", "Name 9"),
+            ("2", "Shown", "Name 9"),
+            ("5", "QR Act", "Song"),
+        ),
+        _chart("top100", ("5", "Else", "Nothing")),
+    ]
+    catalog = _catalog(datasets, ("9", [("Own", "Spelling")], [("top100", "5")]))
+    clear = ("Shown feat. X", "Name 9")
+    tracks = [
+        _track("Own", "Spelling", top40=1, top100=5),
+        _track(*clear, top40=2),
+        _track("Q.R. Act", "Song", top40=5),
+    ]
+
+    result = _seed(datasets, tracks, catalog, answers={("Own", "Spelling"): False})
+
+    assert _waiting(result) == {clear: REFUSED}
+    assert _placed(result) == [("Q.R. Act", "Song")]
+
+
+def _shared(*raws, **years):
+    """top40 with several songs in an entry; y1990={position: "id id"}"""
+    songs = {raw[0]: Song(*raw) for raw in raws}
+    editions = [
+        Edition(
+            {"year": int(year[1:])},
+            100,
+            [
+                ChartEntry(at, [songs[sid] for sid in ids.split()], {})
+                for at, ids in entries.items()
+            ],
+        )
+        for year, entries in years.items()
+    ]
+    return [HitlistData("top40", songs, editions, Path())]
+
+
+@pytest.mark.parametrize("by_rule", [False, True])
+def test_no_track_changes_song_at_the_same_position(by_rule):
+    """Songs 1 and 2 share an entry, so the untagged track would keep its
+    position while it goes from one song to the other."""
+    if by_rule:
+        edit = ("P.M. Act", "Tune (single mix)")
+        datasets = _shared(
+            ("1", "P.M. Act", "Tune"),
+            ("2", "PM Act", "Tune (album version)"),
+            ("3", *edit),
+            ("4", *edit),
+            y1990={5: "1 2", 8: "3", 9: "4"},
+            y1991={7: "2"},
+        )
+    else:
+        edit = EDIT
+        datasets = _shared(
+            ("1", "P.M. Act", "Tune"),
+            ("2", "P.M. Act", "Flip"),
+            y1990={5: "1 2"},
+            y1991={7: "2"},
+        )
+    track = Track(*edit, {"top40": {((1990,), 5), ((1991,), 7)}})
+    answers = {} if by_rule else {edit: True}
+
+    result = _seed(datasets, [track, _track(*TUNE)], answers=answers)
+
+    assert _waiting(result) == {edit: LOSES}
+    assert result.catalog is EMPTY
+
+
+def test_a_marked_entry_that_no_longer_helps_its_track_is_placed_again():
+    """Placed under the shorter title, which ``strict`` never tries."""
+    track = _track(*EDIT, top40=1)
+    (entry,) = _entries(ONE, [track])
+    first = propose(EMPTY, ONE, [entry], [track], "recording", log)
+    marked = replace(entry, placed="@1")
+
+    same = propose(first.catalog, ONE, [marked], [track], "recording", log)
+    strict = propose(first.catalog, ONE, [marked], [track], "strict", log)
+
+    assert (same.placed, same.waiting) == ([], [])
+    assert _placed(strict) == [EDIT]
+    assert _positions(ONE, strict.catalog, track, "strict") == track.tagged
+
+
+def test_a_given_bind_report_is_used(monkeypatch):
+    """Binding again would log each dangling link a second time."""
+    track = _track(*TUNE, top40=1)
+    entries = _entries(ONE, [track])
+    report = bind_links(EMPTY, ONE, log)
+    monkeypatch.setattr("beetsplug.hitlisttag.seedplace.bind_links", None)
+
+    result = propose(EMPTY, ONE, entries, [track], "recording", log, report=report)
+
+    assert _placed(result) == [TUNE]

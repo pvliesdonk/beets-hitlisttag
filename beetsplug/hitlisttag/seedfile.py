@@ -344,7 +344,15 @@ def placed_song(
 ) -> str | None:
     """The ``"@id"`` of the catalog song that links all the entry's songs (a
     list answer: the listed ones) and that the entry's name resolves to."""
-    return _placed(entry, *_holders(catalog, live), catalog, live)
+    return placed_songs([entry], catalog, live)[0]
+
+
+def placed_songs(
+    entries: Iterable[Entry], catalog: Catalog, live: Mapping[str, LiveChart]
+) -> list[str | None]:
+    """``placed_song`` of each entry, reading the catalog's links only once."""
+    holders = _holders(catalog, live)
+    return [_placed(entry, *holders, catalog, live) for entry in entries]
 
 
 def _holders(catalog: Catalog, live: Mapping[str, LiveChart]) -> tuple[dict, dict]:
