@@ -727,6 +727,8 @@ class CatalogIndex:
     def lookup(
         self, artist: str, title: str, *, unclaimed: bool = False
     ) -> LookupResult:
+        """A partly dangling chart is in both ``placements`` and
+        ``unbound_charts``; the caller must hold it back."""
         key = (match_key(artist), match_key(title))
         if not key[0] or not key[1]:
             return LookupResult(normalized=None, placements={}, ambiguous_charts=set())

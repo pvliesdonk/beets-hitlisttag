@@ -26,9 +26,11 @@ _SUFFIX = re.compile(
 
 _DIFFERENT = frozenset(
     "live unplugged remix acoustic akoestisch demo karaoke instrumental "
-    "instrumentaal dub cover extended remixed rerecorded 12 club".split()
+    "instrumentaal dub cover extended remixed rerecorded rerecording remake "
+    "12 12inch 12in club clubmix".split()
 )
-_DIFFERENT_PAIRS = ("re recorded", "re mix", "re mixed")  # hyphenated spellings
+# Hyphenated spellings.
+_DIFFERENT_PAIRS = ("re recorded", "re recording", "re mix", "re mixed")
 _SAME = frozenset(
     "radio single album lp original studio mono stereo edit mix version versie "
     "albumversie singleversie radioversie studioversie a side 7 inch".split()
@@ -120,7 +122,7 @@ class Conflict:
 
     owner: str  # catalog song id of the first title that resolved to one
     other: str  # the first shorter title's that differs
-    charts: list[str]  # sorted; charts left unresolved because of it
+    charts: list[str]  # sorted; charts the stop leaves undecided
 
 
 @dataclass
@@ -146,7 +148,8 @@ def resolve(index: CatalogIndex, artist: str, title: str, variants: str) -> Reso
 
     A shorter title belonging to another catalog song than the track's ends the
     filling: the two may be separate on purpose. The undecided charts that this
-    title or a still shorter one has placements for are reported as the conflict.
+    title or a still shorter one has placements for, or finds dangling or
+    ambiguous, are reported as the conflict.
     """
     full = index.lookup(artist, title)
     if full.unnormalizable:
@@ -165,8 +168,9 @@ def resolve(index: CatalogIndex, artist: str, title: str, variants: str) -> Reso
                 _fill(result, found, shorter)
                 continue
             other = song
-        # Also a chart a nearer title holds back: it must show up somewhere.
-        lost |= set(found.placements) - found.unbound_charts - _decided(result)
+        # Also the dangling and ambiguous ones: no other report list gets them.
+        named = set(found.placements) | found.unbound_charts | found.ambiguous_charts
+        lost |= named - _decided(result)
     if lost:
         result.conflict = Conflict(owner, other, sorted(lost))
     if result.is_miss:

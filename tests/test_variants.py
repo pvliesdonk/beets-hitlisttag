@@ -123,6 +123,15 @@ def test_same_recording(suffix):
         "club remaster",
         "club remastered 2001",
         "live albumversie",
+        "2011 Re-Recording Remastered",
+        "rerecording remaster",
+        "remake, remastered",
+        "12inch remaster",
+        "12in remaster",
+        "clubmix remaster",
+        "Japanese version remaster",
+        "new version remastered",
+        "Tiësto mix remastered",
     ],
 )
 def test_different_version(suffix):
@@ -291,9 +300,9 @@ class TestResolve:
         }
         assert result.conflict is None
 
-    def test_no_conflict_for_a_chart_the_other_song_holds_back(self):
-        # The other song's top40 is partly dangling: it would not be generated
-        # for that song either, so the conflict cost nothing.
+    def test_conflict_lists_a_chart_the_other_song_holds_back(self):
+        # The other song's top40 is partly dangling, so it gives nothing, but
+        # the history under "Levels" must still show up somewhere.
         result = _resolve(
             _split_names(),
             _song(
@@ -307,7 +316,40 @@ class TestResolve:
             ),
         )
         assert result.placements == {"top100": _at("top100", 1)}
-        assert result.conflict is None
+        assert result.conflict == Conflict("1", "2", ["top40"])
+
+    def test_conflict_lists_a_chart_the_other_song_finds_entirely_dangling(self):
+        result = _resolve(
+            _split_names(),
+            _song(
+                "1", "Levels (radio edit)", _link("top100", "1", "Levels (radio edit)")
+            ),
+            _song("2", "Levels", _link("top40", "99", "Gone"), alias="Levels"),
+        )
+        assert result.placements == {"top100": _at("top100", 1)}
+        assert result.conflict == Conflict("1", "2", ["top40"])
+
+    def test_conflict_lists_a_chart_the_other_song_finds_only_ambiguous(self):
+        full, mono = "Song (mono) (radio edit)", "Song (mono)"
+        result = _resolve(
+            [_chart("top100", full, mono), _chart("top40", mono, "Song [mono]")],
+            _song("1", full, _link("top100", "1", full)),
+            _song("2", mono, _link("top100", "2", mono), alias=mono),
+            title=full,
+        )
+        assert result.placements == {"top100": _at("top100", 1)}
+        assert result.conflict == Conflict("1", "2", ["top40"])
+
+    def test_conflict_lists_a_chart_ambiguous_under_a_title_past_the_stop(self):
+        full, mono = "Song (mono) (radio edit)", "Song (mono)"
+        result = _resolve(
+            [_chart("top100", full, mono), _chart("top40", "Song", "Song!")],
+            _song("1", full, _link("top100", "1", full)),
+            _song("2", mono, _link("top100", "2", mono)),
+            title=full,
+        )
+        assert result.placements == {"top100": _at("top100", 1)}
+        assert result.conflict == Conflict("1", "2", ["top40"])
 
     def test_shorter_title_can_find_the_catalog_song(self):
         song = _song(
