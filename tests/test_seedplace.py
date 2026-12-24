@@ -644,3 +644,81 @@ def test_placed_tracks_get_at_least_the_tag():
         after = _positions(datasets, result.catalog, track)
         for chart, tagged in track.tagged.items():
             assert tagged <= after[chart], track
+
+
+def test_candidates_of_equally_named_raw_songs_share_one_catalog_song():
+    """Two catalog songs linking raw songs of one name would leave that name
+    to neither."""
+    datasets = [
+        _chart("top40", ("7", "PM Act", "Tune")),
+        _chart("top100", ("3", "PM Act", "Tune")),
+    ]
+    tracks = [
+        _track("P.M. Act", "Tune", top40=7),
+        _track("PM Act & X", "Tune", top100=3),
+    ]
+
+    result = _seed(datasets, tracks)
+
+    assert [p.song for p in result.placed] == ["@1", "@1"]
+
+
+def test_an_answer_the_catalog_already_carries_out_is_placed():
+    """Even where placing it now would touch two catalog songs."""
+    datasets = [
+        _chart("top40", ("7", "PM Act", "Tune")),
+        _chart("top100", ("3", "PM Act", "Tune")),
+    ]
+    track = _track("P.M. Act", "Tune", top40=7)
+    entries = _entries(datasets, [track], answers={("P.M. Act", "Tune"): True})
+    catalog = _catalog(
+        datasets,
+        ("1", [("P.M. Act", "Tune")], [("top40", "7")]),
+        ("2", [], [("top100", "3")]),
+    )
+
+    result = propose(catalog, datasets, entries, [track], "recording", log)
+
+    assert [p.song for p in result.placed] == ["@1"]
+    assert result.catalog is catalog
+
+
+def test_loss_through_a_shorter_title_withdraws_only_its_own_song():
+    datasets = [
+        _chart(
+            "top40",
+            ("1", "PM Act", "Tune"),
+            ("2", "Else", "Nothing"),
+            ("3", "QR Act", "Song"),
+        )
+    ]
+    tracks = [
+        _track("PM Act", "Tune", top40=2),
+        _track("PM Act", "Tune (radio edit)"),
+        _track("Q.R. Act", "Song", top40=3),
+    ]
+    answers = {("PM Act", "Tune"): True, ("Q.R. Act", "Song"): True}
+
+    result = _seed(datasets, tracks, answers=answers)
+
+    assert _waiting(result) == {("PM Act", "Tune"): LOSES}
+    assert _placed(result) == [("Q.R. Act", "Song")]
+
+
+def test_loss_of_another_catalog_song_withdraws_the_one_that_took_the_link():
+    """Song 9 finds raw song 1 by its own name until something links it."""
+    datasets = [
+        _chart("top40", ("1", "Shown", "Name 9"), ("3", "QR Act", "Song")),
+        _chart("top100", ("5", "Else", "Nothing")),
+    ]
+    catalog = _catalog(datasets, ("9", [("Own", "Spelling")], [("top100", "5")]))
+    tracks = [
+        _track("Shown feat. X", "Name 9", top40=1),
+        _track("Own", "Spelling", top100=5),
+        _track("Q.R. Act", "Song", top40=3),
+    ]
+
+    result = _seed(datasets, tracks, catalog)
+
+    assert _waiting(result) == {("Shown feat. X", "Name 9"): LOSES}
+    assert _placed(result) == [("Q.R. Act", "Song")]
