@@ -822,15 +822,18 @@ command to run.
    ```
 
    A track spelled like one of the song's linked songs still reaches it without
-   the alias, and keeps its `placed` mark. Then also remove that link
-   (`beet chartscatalog unlink @4 CHART:ID`), or drop the song.
+   the alias, and keeps its `placed` mark. Then drop the song after all: other
+   tracks may be on it because of that link, and `chartsgen` would write the
+   wrong positions to them if you only removed the link.
 
 2. Set the entry's `answer` to `no`.
 
 The next `seed` removes the `placed` mark, and puts back other tracks that were
 on a dropped song. One that could only return by giving the refused track that
-history again waits, with the reason `an answer rules this out`. Tags that
-`chartsgen` has already written stay as they are.
+history again waits, with the reason `an answer rules this out`. Answer the
+entries that wait before you run `chartsgen`: a track that is off its song can
+match another one by name. Tags that `chartsgen` has already written stay as
+they are.
 
 ## Keeping the dataset current
 
