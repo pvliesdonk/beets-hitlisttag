@@ -205,7 +205,8 @@ def test_chart_matched_through_an_alias_does_not_question_the_name(title):
 
 
 def test_unmatched_chart_still_questions_a_remix_matched_elsewhere():
-    data = [_one("PM Act", "Tune"), _top40("P.M. Act")]
+    """top40 has the remix itself, so only top100 has something to question."""
+    data = [_one("PM Act", "Tune"), _top40("P.M. Act", "Tune (Someone remix)")]
     tracks = [Track("P.M. Act", "Tune (Someone remix)", BOTH)]
 
     result = _scan(data, tracks, "loose")

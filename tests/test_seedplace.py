@@ -1602,3 +1602,27 @@ def test_a_tag_is_compared_by_the_charts_own_axes():
     result = _propose(EMPTY, datasets, entries, [Track(*TUNE, tag)], "recording", log)
 
     assert _placed(result) == [TUNE]
+
+
+@pytest.mark.parametrize("order", [1, -1])
+def test_answers_on_a_song_no_name_ties_to_the_costly_one(order):
+    """Alpha takes a raw song from the track on song 9; Beta and Delta are on
+    song 9 by a raw song whose name matches nothing."""
+    datasets = [
+        _chart("top40", ("3", "!!!", "Nothing")),
+        _chart("top100", ("2", "Shown", "Name 9")),
+    ]
+    own = ("Own", "Spelling")
+    catalog = _catalog(datasets, ("9", [own], [("top40", "3")]))
+    delta = ("Delta", "Four")
+    names = [ALPHA, *(BETA, delta)[::order]]
+    tracks = [
+        _track(*own),
+        _track(*ALPHA, top100=2),
+        *(_track(*name, top40=3) for name in names[1:]),
+    ]
+
+    result = _seed(datasets, tracks, catalog, answers=dict.fromkeys(names, True))
+
+    assert _placed(result) == [BETA, delta]
+    assert _waiting(result) == {ALPHA: LOSES}

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import shlex
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -894,7 +895,33 @@ class TestSeed:
             "first run: beet chartscatalog merge @1 @2\n"
         ) in out
         entry = _entries(seeding)[("Remix Act", "Dance (Club Mix)")]
-        assert (entry.reason, entry.placed) == ("joins separate songs", None)
+        # The entry keeps saying why it was asked.
+        assert (entry.reason, entry.placed) == (
+            "chartsgen finds other positions",
+            None,
+        )
+
+    def test_a_merge_with_a_song_not_yet_written_waits_for_it(
+        self, seeding, monkeypatch, capsys
+    ):
+        _run(seeding, "alias", "top40:3", "Medley Act - Medley", yes=True)
+        _track(seeding, "Someone", "Else", top40=[(1970, 1, 5)])
+        _seed_file(seeding, yes=True)
+        medley = [("top40", "6"), ("top40", "7")]
+        _answer(seeding, {"Else": True, "Medley": medley})
+        capsys.readouterr()
+
+        def report(**opts):
+            _seed_file(seeding, **opts)
+            out = capsys.readouterr().out
+            return next(ln for ln in out.splitlines() if "Medley Act - Medley" in ln)
+
+        waits = "    Medley Act - Medley: joins separate songs; "
+        merge = "run: beet chartscatalog merge @1 @3"
+        monkeypatch.setattr(ui, "input_yn", lambda *a, **k: False)
+        assert report() == f"{waits}once the catalog is written, {merge}"
+        assert report(yes=True) == f"{waits}once the catalog is written, {merge}"
+        assert report() == f"{waits}first {merge}"
 
     def test_a_clear_entry_that_waits_says_why(self, seeding, no_prompt, capsys):
         """Its tag names a song of each of two catalog songs."""
@@ -1041,6 +1068,20 @@ class TestSeed:
         assert _entries(seeding)[("Wrong Band", "Nonsense")].note == "just now"
         assert (seeding.data / "catalog.json").read_bytes() == catalog
 
+    def test_an_edit_right_after_the_file_is_written_stops_the_run(
+        self, seeding, monkeypatch, no_prompt
+    ):
+        def write(*args):
+            data = write_entries(*args)
+            _note(seeding, "Nonsense", "just now", False)
+            return data
+
+        monkeypatch.setattr("beetsplug.hitlisttag.write_entries", write)
+        with pytest.raises(ui.UserError, match="^hitlisttag: .*changed.*run .*again"):
+            _seed_file(seeding, yes=True)
+        assert _entries(seeding)[("Wrong Band", "Nonsense")].note == "just now"
+        assert not (seeding.data / "catalog.json").exists()
+
     def test_an_edit_before_the_marks_is_kept(self, seeding, monkeypatch, no_prompt):
         def write(*args):
             write_catalog_file(*args)
@@ -1086,6 +1127,28 @@ class TestSeed:
             entry = _entries(seeding)[("Remix Act ft X", title)]
             assert entry.reason == "some positions name no song"
             assert entry.placed is None
+
+    def test_an_entry_is_not_marked_while_its_chart_has_no_data(self, seeding):
+        """As above, but the chart's file is away for a while: nothing can say
+        then whether the track gets its history."""
+        config["hitlisttag"]["variants"] = "strict"
+        songs = {"9": {"artist": "Some Act", "title": "Some Song"}}
+        entries = [{"position": 1, "songs": ["9"]}]
+        edition = {"axes": {"year": 1999}, "size": 10, "entries": entries}
+        _dataset(seeding, "top2000", songs, [edition])
+        _run(seeding, "alias", "top40:3", "Remix Act ft X - Dance", yes=True)
+        key = ("Remix Act ft X", "Dance (radio edit)")
+        _track(seeding, *key, top40=[(1970, 1, 3), (1970, 2, 30)])
+        _seed_file(seeding, yes=True)
+        _note(seeding, key[1], "searched")
+        chart = seeding.data / "top40.json"
+        chart.rename(chart.with_suffix(".away"))
+        _seed_file(seeding, yes=True)
+        assert _entries(seeding)[key].placed is None
+
+        chart.with_suffix(".away").rename(chart)
+        _seed_file(seeding, yes=True)
+        assert _entries(seeding)[key].placed is None
 
     def test_a_note_outlasts_a_missing_chart_file(self, seeding, monkeypatch, capsys):
         songs = {"9": {"artist": "Some Act", "title": "Some Song"}}
@@ -1164,6 +1227,13 @@ class TestSeed:
         config["hitlisttag"]["variants"] = "recording"
         (seeding.data / "top40.json").unlink()
         refused("no chart data", good)
+
+    def test_an_unknown_home_directory_is_a_plain_name(
+        self, seeding, tmp_path, monkeypatch
+    ):
+        monkeypatch.chdir(tmp_path)
+        _run(seeding, "seed", "~nosuchuser/seed.yaml", yes=True)
+        assert (tmp_path / "~nosuchuser" / "seed.yaml").exists()
 
     def test_a_failed_mark_says_the_catalog_is_written(self, seeding, monkeypatch):
         calls = []
@@ -1273,3 +1343,129 @@ class TestSeedKeepsTags:
 
         assert _entries(tagged)[("Act Band", edit)].placed == "@1"
         assert _generated(tagged, placed) == FOUND
+
+
+class TestSeedAnswerChanged:
+    """A placement is undone with the other actions: seeding only adds."""
+
+    def _advised(self, env, capsys):
+        """Seed, and run what the report says to run first."""
+        capsys.readouterr()
+        _seed_file(env, yes=True)
+        out = capsys.readouterr().out
+        lines = [line for line in out.splitlines() if "first run: " in line]
+        for command in " ".join(lines).split("beet chartscatalog ")[1:]:
+            _run(env, *shlex.split(command.removesuffix("; then: ")), yes=True)
+        capsys.readouterr()
+        _seed_file(env, yes=True)
+        return out, lines, capsys.readouterr().out
+
+    @pytest.mark.parametrize("marked", [True, False])
+    def test_no_for_a_placed_entry(self, seeding, capsys, marked):
+        """Also where the run that placed it ended before it marked the file."""
+        name = ("Pretend Act feat. Friend", "Made Up Tune")
+        _seed_file(seeding, yes=True)
+        entries = read_entries(seeding.file)
+        for entry in entries:
+            if entry.placed:
+                entry.answer, entry.placed = False, entry.placed if marked else None
+        write_entries(seeding.file, entries)
+
+        out, lines, after = self._advised(seeding, capsys)
+
+        assert "  0 answered no\n" in out
+        assert "  1 changed answer waits for a change of the catalog:\n" in out
+        assert lines == [
+            f"    {' - '.join(name)}: answered no, but still placed in @1; "
+            "first run: beet chartscatalog drop @1"
+        ]
+        assert "  1 answered no\n" in after and "first run" not in after
+        assert _entries(seeding)[name].placed is None
+        assert _catalog(seeding)["songs"] == {}
+
+    def test_no_for_one_of_two_tracks_on_a_song(self, seeding, capsys):
+        other = ("Pretend Act ft. Friend", "Made Up Tune!")
+        _track(seeding, *other, top40=[TOP])
+        _seed_file(seeding, yes=True)
+        _answer(seeding, {"Made Up Tune": False})
+
+        out, lines, after = self._advised(seeding, capsys)
+
+        assert lines == [
+            "    Pretend Act feat. Friend - Made Up Tune: answered no, but still "
+            "placed in @1; first run: beet chartscatalog unalias @1 "
+            "'Pretend Act feat. Friend - Made Up Tune'"
+        ]
+        assert "  1 answered no\n" in after and "first run" not in after
+        marks = {e.title: e.placed for e in read_entries(seeding.file)}
+        assert (marks["Made Up Tune"], marks["Made Up Tune!"]) == (None, "@1")
+
+    @pytest.mark.parametrize("alias", [True, False])
+    def test_no_for_a_track_spelled_like_a_linked_song(self, seeding, capsys, alias):
+        """Without the alias, it still gets there by that song's name."""
+        songs = {"9": {"artist": "Pretend Act ft Friend", "title": "Made Up Tune"}}
+        entries = [{"position": 1, "songs": ["9"]}]
+        edition = {"axes": {"year": 1999}, "size": 10, "entries": entries}
+        _dataset(seeding, "top2000", songs, [edition])
+        name = ("Pretend Act ft Friend", "Made Up Tune")
+        _track(seeding, *name, top40=[TOP], top2000=[(1999, 1)])
+        _seed_file(seeding, yes=True)
+        label = " - ".join(name)
+        first = f"beet chartscatalog unalias @1 '{label}'; then: "
+        if not alias:
+            _run(seeding, "unalias", "@1", label, yes=True)
+            first = ""
+        entries = read_entries(seeding.file)
+        for entry in entries:
+            if (entry.artist, entry.title) == name:
+                entry.answer = False
+        write_entries(seeding.file, entries)
+
+        out, lines, after = self._advised(seeding, capsys)
+
+        assert lines == [
+            f"    {label}: answered no, but still placed in @1; first run: "
+            f"{first}beet chartscatalog unlink @1 top2000:9"
+        ]
+        assert "  1 answered no\n" in after and "first run" not in after
+
+    @pytest.mark.parametrize("shorter", [["6"], ["7"]])
+    def test_a_shorter_list_for_a_placed_entry(self, seeding, capsys, shorter):
+        _seed_file(seeding, yes=True)
+        _answer(seeding, {"Medley": [("top40", "6"), ("top40", "7")]})
+        _seed_file(seeding, yes=True)
+        _answer(seeding, {"Medley": [("top40", sid) for sid in shorter]})
+
+        out, lines, after = self._advised(seeding, capsys)
+
+        (left,) = {"6", "7"} - set(shorter)
+        assert lines == [
+            "    Medley Act - Medley: @2 still links what the answer leaves out; "
+            f"first run: beet chartscatalog unlink @2 top40:{left}"
+        ]
+        assert "first run" not in after
+        assert [ln["song"] for ln in _catalog(seeding)["songs"]["2"]["links"]] == (
+            shorter
+        )
+
+    def test_a_list_that_swaps_the_song(self, seeding, capsys):
+        """Seeding can't join the new song to the old one."""
+        _seed_file(seeding, yes=True)
+        _answer(seeding, {"Both Sides": [("top40", "5")]})
+        _seed_file(seeding, yes=True)
+        _answer(seeding, {"Both Sides": [("top40", "4")]})
+
+        out, lines, after = self._advised(seeding, capsys)
+
+        assert "changed answer" not in out
+        assert lines == [
+            "    Duo Acts - Both Sides: joins separate songs; "
+            "first run: beet chartscatalog unlink @2 top40:5"
+        ]
+        assert "1 by answer" in after and "first run" not in after
+
+    def test_a_no_that_was_never_placed_needs_no_advice(self, seeding, capsys):
+        _seed_file(seeding, yes=True)
+        _answer(seeding, {"Nonsense": False})
+        out, lines, _ = self._advised(seeding, capsys)
+        assert "  1 answered no\n" in out and lines == []

@@ -217,9 +217,10 @@ def _parse_answer(
     return refs
 
 
-def write_entries(path: Path, entries: list[Entry]) -> None:
-    """Atomically replace ``path`` with ``entries``, in the file's own order.
-    A file that already reads the same is left alone."""
+def write_entries(path: Path, entries: list[Entry]) -> bytes:
+    """Atomically replace ``path`` with ``entries``, in the file's own order,
+    and return what it holds then. A file that already reads the same is left
+    alone."""
     entries = sorted(entries, key=_order)
     text = yaml.dump(
         [_plain(entry) for entry in entries],
@@ -235,11 +236,13 @@ def write_entries(path: Path, entries: list[Entry]) -> None:
         data = text.encode("utf-8")
         exists = path.exists()
         if exists and path.read_bytes() == data:
-            return
-        if _load(text, path) != entries:
-            raise SeedFileError(
-                f"{path}: not written: it would not read back as it was given"
-            )
+            return data
+        for entry, back in zip(entries, _load(text, path), strict=True):
+            if back != entry:
+                raise SeedFileError(
+                    f"{path}: not written: the entry {entry.artist} - {entry.title} "
+                    f"would not read back as it was given"
+                )
         path.parent.mkdir(parents=True, exist_ok=True)
         mode = stat.S_IMODE(path.stat().st_mode) if exists else 0o644
         fd, tmp_name = tempfile.mkstemp(
@@ -252,6 +255,7 @@ def write_entries(path: Path, entries: list[Entry]) -> None:
             os.fsync(fh.fileno())
         os.chmod(tmp, mode)
         os.replace(tmp, path)
+        return data
     except (OSError, UnicodeError) as err:
         raise SeedFileError(f"{path}: cannot write the review file: {err}") from err
     finally:
@@ -390,15 +394,27 @@ def _placed(
             holding.add(linked.get((chart, today)))
     if len(holding) != 1 or (sid := holding.pop()) is None:
         return None
-    # As the lookup does: an alias, else a linked raw song's name, for the
-    # title or, where the alias dropped a suffix, a shorter one.
-    for title in (entry.title, *shorter_titles(entry.title, "recording")):
-        key = (match_key(entry.artist), match_key(title))
+    return f"@{sid}" if song_of(entry, named, catalog) == sid else None
+
+
+def names_of(entry: Entry) -> list[tuple[str, str]]:
+    """The match keys an entry's track goes by: its title and, as an alias may
+    have dropped a suffix, the shorter ones."""
+    titles = (entry.title, *shorter_titles(entry.title, "recording"))
+    return [(match_key(entry.artist), match_key(title)) for title in titles]
+
+
+def song_of(
+    entry: Entry, named: Mapping[tuple[str, str], set[str]], catalog: Catalog
+) -> str | None:
+    """The catalog song an entry's name leads to. As the lookup does: by an
+    alias, else by a linked raw song's name, which ``named`` has."""
+    for key in names_of(entry):
         owner = catalog.alias_owner(key)
         if owner is None and len(named.get(key, ())) == 1:
             (owner,) = named[key]
         if owner is not None:
-            return f"@{sid}" if owner == sid else None
+            return owner
     return None
 
 

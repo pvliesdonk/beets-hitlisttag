@@ -614,8 +614,8 @@ def test_entries_that_would_read_back_differently_are_not_written(tmp_path, bad)
     write_entries(path, [_entry()])
     before = path.read_bytes()
 
-    with pytest.raises(SeedFileError, match="seed.yaml"):
-        write_entries(path, [bad])
+    with pytest.raises(SeedFileError, match=r"seed.yaml.*P\.M\. Act - Tune"):
+        write_entries(path, [_entry(title="Another"), bad])
 
     assert path.read_bytes() == before
     assert list(tmp_path.iterdir()) == [path]

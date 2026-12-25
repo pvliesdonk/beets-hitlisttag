@@ -11,6 +11,7 @@ its tag holds, or would give a track a song that an answer refused it.
 from __future__ import annotations
 
 import logging
+import shlex
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from itertools import chain, combinations, zip_longest
@@ -32,7 +33,7 @@ from .dataset import HitlistData, _id_sort_key
 from .generate import one_per_edition
 from .lookup import SongLookupIndex
 from .seed import Track
-from .seedfile import Entry, placed_songs, rebind
+from .seedfile import Entry, names_of, placed_songs, rebind, song_of
 from .variants import resolve, shorter_titles
 
 _JOINS = "joins separate songs"
@@ -331,6 +332,84 @@ def _refused(
     return {name: raws for name, raws in left.items() if raws}, unsettled
 
 
+@dataclass
+class Leftover:
+    """What the catalog still holds against a changed answer, as seeding never
+    takes anything out of it."""
+
+    entry: Entry
+    song: str  # the "@id" of the catalog song
+    commands: list[str]  # the ``chartscatalog`` actions that take it out
+
+
+def leftovers(
+    entries: list[Entry], catalog: Catalog, live: Mapping[str, LiveChart]
+) -> list[Leftover]:
+    """The entries whose answer refuses what ``catalog`` gives their track: a
+    ``no`` for one it holds, and a list that leaves out a song it links."""
+    named = _linked_names(catalog, live)
+    todays = [rebind(entry, live) for entry in entries]
+    refused, _ = _refused(entries, _contradicting(entries, todays), live)
+    placed = placed_songs(entries, catalog, live)
+    out = []
+    for entry, held in zip(entries, placed, strict=True):
+        if entry.answer is False:
+            if held is None:
+                continue
+            sid = held.removeprefix("@")
+            alone = placed.count(held) == 1
+            commands = _undoing(entry, catalog.songs[sid], live, alone)
+        elif isinstance(entry.answer, list) and (sid := song_of(entry, named, catalog)):
+            shown = {
+                (chart, raw)
+                for chart, songs in entry.charts.items()
+                for song in songs
+                for today in [rebind(replace(entry, charts={chart: [song]}), live)]
+                for raw in (today or {}).get(chart, [])
+            }
+            left = shown & refused.get(_key(entry), set())
+            commands = _unlinking(catalog.songs[sid], left)
+        else:
+            continue
+        if commands:
+            out.append(Leftover(entry, f"@{sid}", commands))
+    return sorted(out, key=lambda one: _by_name(one.entry))
+
+
+def _undoing(
+    entry: Entry, song: CatalogSong, live: Mapping[str, LiveChart], alone: bool
+) -> list[str]:
+    """What takes an entry's track off ``song``. By a linked raw song's name it
+    gets there without its alias too. ``alone``: no other entry is on it."""
+    keys = names_of(entry)
+    links = {(link.chart, link.song) for link in song.links}
+    spelled = {
+        (chart, raw)
+        for chart, raw in links
+        if chart in live
+        and raw in live[chart].songs
+        and live[chart].name_key(raw) in keys
+    }
+    aliases = [alias for alias in song.aliases if alias.key() in keys]
+    if not spelled and alone and len(aliases) == len(song.aliases):
+        if links <= set(_recorded(entry)):
+            return [f"drop @{song.id}"]
+    names = [
+        shlex.quote(f"{alias.artist} - {alias.title}")
+        for alias in aliases
+        if spelled != links  # the last link takes the song and its aliases along
+    ]
+    return [f"unalias @{song.id} {name}" for name in names] + _unlinking(song, spelled)
+
+
+def _unlinking(song: CatalogSong, raws: set[Raw]) -> list[str]:
+    return [
+        f"unlink @{song.id} {link.chart}:{link.song}"
+        for link in song.links
+        if (link.chart, link.song) in raws
+    ]
+
+
 class _Library:
     """What every track gets from a catalog. What doesn't depend on the catalog
     is built once, as each round of ``_place`` asks again."""
@@ -457,12 +536,13 @@ class _Library:
 
         for name in self.names | self.refused:
             yield nodes(_titles(name, self))
-        for song in catalog.songs.values():
+        for sid, song in catalog.songs.items():
             links = [(link.artist, link.title) for link in song.links]
             raws = [self._raw_names.get((ln.chart, ln.song)) for ln in song.links]
             names = [(song.artist, song.title), *links, *filter(None, raws)]
             known = [*song.aliases, *(Alias(*name) for name in names)]
-            yield nodes(known)
+            # Itself too: a raw song's name may match nothing.
+            yield [("song", sid), *nodes(known)]
 
     def _held(self, index: CatalogIndex, artist: str, title: str) -> _Held:
         out = _Held(set(), set())

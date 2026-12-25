@@ -57,7 +57,7 @@ from .seedfile import (
     update,
     write_entries,
 )
-from .seedplace import Placement, Waiting, propose
+from .seedplace import Leftover, Placement, Waiting, leftovers, propose
 from .variants import VARIANTS, resolve
 
 log = beets_logging.getLogger("beets.hitlisttag")
@@ -183,7 +183,8 @@ def _propose_seeding(
         if settled:
             break
     for one in proposal.waiting:
-        one.entry.reason = one.reason
+        if one.entry.answer is None:  # else it keeps saying why it was asked
+            one.entry.reason = one.reason
     shown = set().union(*map(_songs_shown, entries))
     settling = [replace(e, placed=None) for e in asked if _songs_shown(e) - shown]
     return _Seeding(
@@ -222,10 +223,8 @@ def _mark_open(
 
     def gets(entry: Entry) -> bool:
         found = resolve(index, entry.artist, entry.title, variants).placements
-        # A chart without data can't say; the link does.
-        there = {c: shown for c, shown in entry.charts.items() if c in live}
-        todays = rebind(replace(entry, charts=there), live) or {}
-        return all(
+        todays = rebind(entry, live)  # None too where a chart has no data
+        return todays is not None and all(
             at in [(p.axes, p.position) for p in found.get(chart, [])]
             for chart, raws in todays.items()
             for raw in raws
@@ -247,15 +246,30 @@ def _marked_by(
     return [replace(e, placed=next(songs)) if e.placed else e for e in entries]
 
 
-def _seed_lines(seeding: _Seeding, unreadable: list[str], file: Path) -> list[str]:
-    """The report of a seeding run: counts, and details only for problems."""
+def _seed_lines(
+    seeding: _Seeding,
+    left: list[Leftover],
+    catalog: Catalog,
+    unreadable: list[str],
+    file: Path,
+) -> list[str]:
+    """The report of a seeding run: counts, and details only for problems.
+    ``catalog`` is the one the commands it names would find."""
 
     def count(n: int, one: str, many: str) -> str:
         return f"{n:,} {one if n == 1 else many}"
 
+    def first(commands: list[str]) -> str:
+        each = "; then: ".join(f"beet chartscatalog {c}" for c in commands)
+        return f"; first run: {each}"
+
+    def same(one: Entry, other: Entry) -> bool:
+        return replace(one, placed=None) == replace(other, placed=None)
+
     found = seeding.found
     answered = sum(one.by_answer for one in seeding.placed)
     refused = sum(entry.answer is False for entry in seeding.entries)
+    refused -= sum(o.entry.answer is False for o in left)
     blocked = [one for one in seeding.waiting if one.entry.answer is not None]
     lines = [
         f"Seeding from {count(found.tagged, 'tagged track', 'tagged tracks')}:",
@@ -271,9 +285,27 @@ def _seed_lines(seeding: _Seeding, unreadable: list[str], file: Path) -> list[st
         line = f"    {one.artist} - {one.title}: {one.reason}"
         if one.loser:
             line += f": {one.loser}"
-        if one.merge:
-            line += f"; first run: beet chartscatalog merge {' '.join(one.merge)}"
+        commands = [c for o in left if same(o.entry, one.entry) for c in o.commands]
+        if commands:
+            line += first(commands)
+        elif one.merge:
+            new = {sid.removeprefix("@") for sid in one.merge} - catalog.songs.keys()
+            when = "once the catalog is written, run" if new else "first run"
+            line += f"; {when}: beet chartscatalog merge {' '.join(one.merge)}"
         lines.append(line)
+    changed = [o for o in left if not any(same(o.entry, one.entry) for one in blocked)]
+    if changed:
+        answers = count(len(changed), "changed answer waits", "changed answers wait")
+        lines.append(f"  {answers} for a change of the catalog:")
+    for o in changed:
+        said = (
+            f"answered no, but still placed in {o.song}"
+            if o.entry.answer is False
+            else f"{o.song} still links what the answer leaves out"
+        )
+        lines.append(
+            f"    {o.entry.artist} - {o.entry.title}: {said}{first(o.commands)}"
+        )
     if found.no_dataset:
         charts = count(found.no_dataset.total(), "tagged chart", "tagged charts")
         each = ", ".join(
@@ -1076,7 +1108,7 @@ class HitlistTag(BeetsPlugin):
             raise ui.UserError(
                 "hitlisttag: chartscatalog seed takes one argument, the review file"
             )
-        file = Path(args[0]).expanduser()
+        file = Path(os.path.expanduser(args[0]))
         variants = self.variants
         path, datasets, catalog = self._catalog_inputs()
         if file.resolve().is_relative_to(path.parent.resolve()):
@@ -1126,19 +1158,20 @@ class HitlistTag(BeetsPlugin):
                 one.title,
                 ", ".join(f"{chart}:{raw}" for chart, raw in one.raws),
             )
-        change = curate.Change(
-            seeding.catalog,
-            _seed_lines(seeding, unreadable, file),
-            seeding.catalog.songs != catalog.songs,
-        )
         # Until the catalog is written, what it would settle is still a question.
         asking = _marked_by(seeding.entries, catalog, live) + seeding.settling
+        left = leftovers(asking, catalog, live)
+        change = curate.Change(
+            seeding.catalog,
+            _seed_lines(seeding, left, catalog, unreadable, file),
+            seeding.catalog.songs != catalog.songs,
+        )
         unchanged()
         try:
-            write_entries(file, asking)
+            # Not read back: an edit may already have followed it.
+            held = write_entries(file, asking)
         except SeedFileError as err:
             raise ui.UserError(f"hitlisttag: {err}") from err
-        held = _content(file)
         if not self._apply(
             change, report, path, yes, "the catalog is unchanged", unchanged
         ):
