@@ -22,7 +22,7 @@ from beetsplug.hitlisttag.catalog import (
 from beetsplug.hitlisttag.dataset import Edition, HitlistData, Song
 from beetsplug.hitlisttag.dataset import Entry as ChartEntry
 from beetsplug.hitlisttag.seed import Track, scan
-from beetsplug.hitlisttag.seedfile import update
+from beetsplug.hitlisttag.seedfile import Entry, update
 from beetsplug.hitlisttag.seedplace import propose as _propose
 from beetsplug.hitlisttag.variants import resolve
 
@@ -33,6 +33,8 @@ EMPTY = Catalog({}, Path("mem"))
 JOINS = "joins separate songs"
 LOSES = "another track would lose history"
 REFUSED = "an answer rules this out"
+ALPHA, BETA = ("Alpha", "One"), ("Beta", "Two")
+TUNE, EDIT = ("P.M. Act", "Tune"), ("P.M. Act", "Tune (radio edit)")
 
 
 def _chart(chart, *raws):
@@ -105,7 +107,52 @@ def propose(catalog, datasets, entries, tracks, variants, log, **kwargs):
     for one in [*result.placed, *result.waiting]:
         assert (one.artist, one.title) == (one.entry.artist, one.entry.title)
         assert any(one.entry is entry for entry in entries)
+    _no_tag_lost(catalog, datasets, entries, tracks, variants, result)
     return result
+
+
+def _no_tag_lost(catalog, datasets, entries, tracks, variants, result):
+    """``chartsgen`` replaces a chart where it finds something, and leaves it
+    alone where it finds nothing."""
+    placed = {id(p.entry) for p in result.placed} | {id(e) for e in entries if e.placed}
+    for track in tracks:
+        before = _positions(datasets, catalog, track, variants)
+        after = _positions(datasets, result.catalog, track, variants)
+        answered = [
+            e for e in entries if e.answer is not None and _name(e) == _name(track)
+        ]
+        for chart, tagged in track.tagged.items():
+            dropped = tagged - after.get(chart, tagged)
+            if not dropped & before.get(chart, tagged):
+                continue
+            songs = live_charts(datasets)[chart]
+            settled = {}
+            for at in tagged:
+                cited = {
+                    f"{songs.songs[raw].artist} - {songs.songs[raw].title}"
+                    for raw, places in songs.placements.items()
+                    if at in {((axes["year"],), n) for axes, n in places}
+                }
+                if cited:
+                    settled[at] = any(
+                        label in cited
+                        and (id(e) in placed or not _chose(e, chart, raw))
+                        for e in answered
+                        for raw, label in e.charts.get(chart, [])
+                    )
+            whole = bool(settled) and all(settled.values())
+            for at in dropped & before.get(chart, tagged):
+                assert settled.get(at, whole), (track, chart, at)
+
+
+def _name(one):
+    return Alias(one.artist, one.title).key()
+
+
+def _chose(entry, chart, raw):
+    if isinstance(entry.answer, list):
+        return (chart, raw) in entry.answer
+    return entry.answer
 
 
 def _tagged(datasets, raws):
@@ -118,8 +165,12 @@ def _tagged(datasets, raws):
 
 
 def _facts(results):
-    """Placements or waiting entries without the entry they are about."""
-    return [tuple(v for k, v in vars(one).items() if k != "entry") for one in results]
+    """Placements or waiting entries without the entry they are about, or the
+    track that would lose."""
+    return [
+        tuple(v for k, v in vars(one).items() if k not in ("entry", "loser"))
+        for one in results
+    ]
 
 
 def _songs(proposal):
@@ -299,7 +350,9 @@ def test_list_answer_links_only_the_songs_it_names_under_todays_ids():
     assert result.catalog.songs["1"].links[0].title == "Flip"
 
 
-def test_yes_wins_over_the_rule_and_no_stops_it():
+@pytest.mark.parametrize("edition", [None, False])
+def test_yes_wins_over_the_rule_and_no_stops_it(edition):
+    """The answer waits only while the other edition's own tag is open."""
     datasets = [
         _chart(
             "top40",
@@ -313,13 +366,17 @@ def test_yes_wins_over_the_rule_and_no_stops_it():
         _track("P.M. Act", "Tune (radio edit)", top40=2),
         _track("Q.R. Act", "Song", top40=3),
     ]
-    answers = {("P.M. Act", "Tune"): True, ("Q.R. Act", "Song"): False}
+    answers = {TUNE: True, ("Q.R. Act", "Song"): False, EDIT: edition}
 
     result = _seed(datasets, tracks, answers=answers)
 
-    assert _songs(result) == {"1": ([("P.M. Act", "Tune")], [("top40", "1")])}
+    if edition is None:
+        assert result.placed == []
+        assert _waiting(result) == {TUNE: LOSES, EDIT: LOSES}
+        return
+    assert _songs(result) == {"1": ([TUNE], [("top40", "1")])}
     assert [p.by_answer for p in result.placed] == [True]
-    assert _waiting(result) == {("P.M. Act", "Tune (radio edit)"): JOINS}
+    assert result.waiting == []
 
 
 def test_yes_touching_two_catalog_songs_waits():
@@ -755,31 +812,30 @@ def test_loss_of_another_catalog_song_withdraws_the_one_that_took_the_link():
     assert _placed(result) == [("Q.R. Act", "Song")]
 
 
-ALPHA, BETA = ("Alpha", "One"), ("Beta", "Two")
-TUNE, EDIT = ("P.M. Act", "Tune"), ("P.M. Act", "Tune (radio edit)")
 SAME_NAME = [_chart("top40", ("1", "PM Act", "Tune"), ("2", "PM Act", "Tune"))]
 TWO_NAMES = [_chart("top40", ("1", "Aa", "Xx"), ("2", "Bb", "Yy"))]
 
 
 @pytest.mark.parametrize(
-    "datasets, names, linked",
+    "datasets, names, linked, reason",
     [
         # equally named raw songs answered for two tracks
-        (SAME_NAME, (ALPHA, BETA), []),
-        # two editions that share the shorter title
-        (TWO_NAMES, (TUNE, EDIT), []),
+        (SAME_NAME, (ALPHA, BETA), [], JOINS),
+        # two editions that share the shorter title: either alone would give
+        # the other its song
+        (TWO_NAMES, (TUNE, EDIT), [], LOSES),
         # and where each has its own catalog song
-        (SAME_NAME, (ALPHA, BETA), ["1", "2"]),
-        (TWO_NAMES, (TUNE, EDIT), ["1", "2"]),
+        (SAME_NAME, (ALPHA, BETA), ["1", "2"], JOINS),
+        (TWO_NAMES, (TUNE, EDIT), ["1", "2"], LOSES),
     ],
 )
-def test_answers_do_not_join_songs_together(datasets, names, linked):
+def test_answers_do_not_join_songs_together(datasets, names, linked, reason):
     catalog = _catalog(datasets, *((sid, [], [("top40", sid)]) for sid in linked))
     tracks = [_track(*name, top40=n) for n, name in enumerate(names, 1)]
 
     result = _seed(datasets, tracks, catalog, answers=dict.fromkeys(names, True))
 
-    assert _facts(result.waiting) == [(*name, JOINS, []) for name in names]
+    assert _facts(result.waiting) == [(*name, reason, []) for name in names]
     assert result.catalog is catalog
 
 
@@ -1290,8 +1346,10 @@ def test_answers_that_only_three_together_conflict():
         _track(*edition, top40=2),
     ]
     names = [COSTLY, ALPHA, BETA, edition]
+    entries = _entries(datasets, tracks, answers=dict.fromkeys(names, True))
 
-    result = _seed(datasets, tracks, answers=dict.fromkeys(names, True))
+    # The edition's track is gone: its tag would make two of them conflict.
+    result = propose(EMPTY, datasets, entries, tracks[:-1], "recording", log)
 
     assert _placed(result) == [BETA]
     assert _waiting(result) == {ALPHA: JOINS, edition: JOINS, COSTLY: LOSES}
@@ -1427,3 +1485,120 @@ def test_an_answer_is_ruled_out_whatever_is_tried_beside_it():
     assert _placed(result) == [ALPHA]
     assert _waiting(result)[TUNE] == REFUSED
     assert _waiting(result)[gamma] == _waiting(result)[delta] == JOINS
+
+
+OTHER = ("Else", "Nothing")
+TAGGED = [_chart("top40", ("1", "PM Act", "Tune"), ("2", *OTHER), ("3", "Cc", "Zz"))]
+
+
+@pytest.mark.parametrize("answer", [None, True])
+@pytest.mark.parametrize("title", ["Tune", "Tune (single mix)"])
+def test_a_placement_does_not_let_chartsgen_replace_another_tag(title, answer):
+    """``chartsgen`` finds nothing for the other track, so it keeps its tag;
+    the alias would make it find song 1."""
+    edit, other = ("P.M. Act", "Tune (radio edit)"), ("P.M. Act", title)
+    tracks = [_track(*edit, top40=1), _track(*other, top40=2)]
+
+    result = _seed(TAGGED, tracks, answers={edit: answer})
+
+    assert result.placed == []
+    assert _waiting(result)[edit] == LOSES
+    (loser,) = [w.loser for w in result.waiting if w.reason == LOSES]
+    assert loser == f"P.M. Act - {title}"
+
+
+@pytest.mark.parametrize("refusal", [False, [("top100", "5")]])
+def test_a_refused_tag_is_no_loss(refusal):
+    """A ``no``, or a list that leaves the song out."""
+    datasets = [*TAGGED, _chart("top100", ("5", "Dd", "Ww"))]
+    tracks = [
+        _track(*EDIT, top40=1),
+        _track(*TUNE, top40=2, **({"top100": 5} if refusal else {})),
+    ]
+
+    result = _seed(datasets, tracks, answers={TUNE: refusal})
+
+    assert _placed(result) == ([TUNE, EDIT] if refusal else [EDIT])
+    assert _positions(datasets, result.catalog, tracks[1])["top40"] == {((1990,), 1)}
+
+
+def test_part_of_a_tag_refused_leaves_the_rest_a_loss():
+    entries = _entries(TAGGED, [_track(*TUNE, top40=2)], answers={TUNE: False})
+    tracks = [_track(*EDIT, top40=1), _track(*TUNE, top40="2 3")]
+    entries = update(
+        entries,
+        scan(
+            tracks,
+            live_charts(TAGGED),
+            CatalogIndex.from_datasets(TAGGED, EMPTY, log),
+            HITLISTS,
+            "recording",
+        ).candidates,
+        EMPTY,
+        live_charts(TAGGED),
+    )
+
+    result = propose(EMPTY, TAGGED, entries, tracks, "recording", log)
+
+    assert _waiting(result)[EDIT] == LOSES
+
+
+def test_an_answer_speaks_only_for_the_copy_it_is_about():
+    """Copies of a track with different tags each have an entry; the open one
+    counts as another track."""
+    tracks = [_track(*TUNE, top40=1), _track(*TUNE, top40=2)]
+    first, second = _entries(TAGGED, tracks)
+
+    yes = replace(first, answer=True)
+    alone = propose(EMPTY, TAGGED, [yes, second], tracks, "recording", log)
+    no = replace(second, answer=False)
+    both = propose(EMPTY, TAGGED, [yes, no], tracks, "recording", log)
+
+    assert _facts(alone.waiting)[0] == (*TUNE, LOSES, [])
+    assert alone.placed == []
+    assert _placed(both) == [TUNE]
+
+
+def test_an_answer_may_cost_its_own_track_a_position_without_a_song():
+    track = _track(*TUNE, top40="1 99")
+    other = _track(*EDIT, top40="99")
+
+    result = _seed(TAGGED, [track], answers={TUNE: True})
+    waiting = _seed(TAGGED, [track, other], answers={TUNE: True})
+
+    assert _placed(result) == [TUNE]
+    assert _waiting(waiting) == {TUNE: LOSES}
+
+
+def test_an_answer_may_cost_its_own_track_the_worse_of_two_positions():
+    """Both songs chart in one edition, and a tag holds one position of it."""
+    result = _seed(MEDLEY, [_track(*ALPHA, top40="1 2")], answers={ALPHA: BOTH})
+
+    assert _placed(result) == [ALPHA]
+
+
+def test_a_tag_chartsgen_replaces_already_is_no_loss():
+    datasets = [_chart("top40", ("1", "PM Act", "Tune"), ("2", *OTHER))]
+    tracks = [_track("PM Act", "Tune", top40=2), _track(*TUNE, top40=1)]
+
+    result = _seed(datasets, tracks)
+
+    assert _placed(result) == [TUNE]
+    assert _waiting(result) == {("PM Act", "Tune"): "chartsgen finds other positions"}
+
+
+def test_a_tag_is_compared_by_the_charts_own_axes():
+    """The axes of an edition are in the configured order, not sorted."""
+    songs = {"1": Song("1", "PM Act", "Tune")}
+    editions = [
+        Edition({"year": 1990, "week": week}, 40, [ChartEntry(5, [songs["1"]], {})])
+        for week in (1, 2)
+    ]
+    datasets = [HitlistData("top40", songs, editions, Path())]
+    raws = {"top40": [("1", "PM Act - Tune")]}
+    entries = [Entry("P.M. Act", "Tune", raws, "clear")]
+    tag = {"top40": {((1990, 1), 5), ((1990, 2), 5)}}
+
+    result = _propose(EMPTY, datasets, entries, [Track(*TUNE, tag)], "recording", log)
+
+    assert _placed(result) == [TUNE]

@@ -4,8 +4,8 @@ The songs an entry stands for become links of one catalog song, and the
 track's name an alias. Answers are placed first, then what the rule calls
 clear. Entries that share a raw song or a name go to the same catalog song,
 so the order of the library never matters. A placement is withdrawn when it
-would cost any track of the library a song or a position, or would give a
-track a song that an answer refused it.
+would cost any track of the library a song or a position, also one that only
+its tag holds, or would give a track a song that an answer refused it.
 """
 
 from __future__ import annotations
@@ -66,6 +66,7 @@ class Waiting:
     reason: str
     merge: list[str]  # the "@id"s to join first, or empty
     entry: Entry
+    loser: str | None = None  # a track that would lose history
 
 
 @dataclass
@@ -88,13 +89,16 @@ class _Request:
     titles: list[str]
     reason: str | None = None  # why it waits after all
     merge: list[str] = field(default_factory=list)
+    loser: str | None = None
     song: str | None = None
 
     def names(self) -> list[Alias]:
         return [Alias(self.entry.artist, title) for title in self.titles]
 
-    def wait(self, reason: str, merge: Iterable[str] = ()) -> None:
-        self.reason, self.merge = reason, list(merge)
+    def wait(
+        self, reason: str, merge: Iterable[str] = (), loser: str | None = None
+    ) -> None:
+        self.reason, self.merge, self.loser = reason, list(merge), loser
 
 
 @dataclass(eq=False)
@@ -132,7 +136,7 @@ def propose(
     named = _linked_names(catalog, live)
     todays = [rebind(entry, live) for entry in entries]
     contradicting = _contradicting(entries, todays)
-    refused = _refused(entries, contradicting, live)
+    refused, unsettled = _refused(entries, contradicting, live)
     # The file's marks may be older than the catalog, so they are not trusted.
     songs = placed_songs(entries, catalog, live)
     results: list[Placement | Waiting | _Request] = []
@@ -173,7 +177,16 @@ def propose(
     requests = [r for r in results if isinstance(r, _Request) and r.reason is None]
     if requests:
         library = _Library(
-            catalog, datasets, live, tracks, entries, refused, variants, log, report
+            catalog,
+            datasets,
+            live,
+            tracks,
+            entries,
+            refused,
+            unsettled,
+            variants,
+            log,
+            report,
         )
         today = library.resolved(catalog)[1]
         for by_rule in (False, True):
@@ -193,7 +206,9 @@ def propose(
             if result.reason is None:
                 result = _placement(result.entry, f"@{result.song}", result.raws)
             else:
-                result = _waiting(result.entry, result.reason, result.merge)
+                result = _waiting(
+                    result.entry, result.reason, result.merge, result.loser
+                )
         (placed if isinstance(result, Placement) else waiting).append(result)
     return Proposal(catalog, placed, waiting)
 
@@ -241,8 +256,10 @@ def _placement(entry: Entry, song: str, raws: list[Raw]) -> Placement:
     )
 
 
-def _waiting(entry: Entry, reason: str, merge: Iterable[str] = ()) -> Waiting:
-    return Waiting(entry.artist, entry.title, reason, list(merge), entry)
+def _waiting(
+    entry: Entry, reason: str, merge: Iterable[str] = (), loser: str | None = None
+) -> Waiting:
+    return Waiting(entry.artist, entry.title, reason, list(merge), entry, loser)
 
 
 def _recorded(entry: Entry) -> list[Raw]:
@@ -287,15 +304,15 @@ def _key(entry: Entry) -> Name:
 
 def _refused(
     entries: list[Entry], contradicting: set[int], live: Mapping[str, LiveChart]
-) -> dict[Name, set[Raw]]:
+) -> tuple[dict[Name, set[Raw]], dict[Name, set[Raw]]]:
     """The songs each track name was refused: by a ``no``, or by a list that
     leaves them out, unless another answer for the name chose them. Where the
-    answers contradict each other, none has chosen anything."""
+    answers contradict each other, none has chosen anything. Then the songs
+    that may still be the name's: chosen, unanswered or contradicted."""
     refused: dict[Name, set[Raw]] = {}
     chosen: dict[Name, set[Raw]] = {}
+    unsettled: dict[Name, set[Raw]] = {}
     for n, entry in enumerate(entries):
-        if entry.answer is None:
-            continue
         kept = set() if entry.answer is False else set(_recorded(entry))
         for chart, songs in entry.charts.items():
             for song in songs:
@@ -303,14 +320,15 @@ def _refused(
                 today = rebind(replace(entry, charts={chart: [song]}), live)
                 if today is None:
                     continue
-                yes = (chart, song[0]) in kept and n not in contradicting
-                names = chosen if yes else refused
-                names.setdefault(_key(entry), set()).add((chart, today[chart][0]))
-    return {
-        name: left
-        for name, raws in refused.items()
-        if (left := raws - chosen.get(name, set()))
-    }
+                raw = (chart, today[chart][0])
+                yes = (chart, song[0]) in kept
+                if yes or n in contradicting:
+                    unsettled.setdefault(_key(entry), set()).add(raw)
+                if entry.answer is not None:
+                    names = chosen if yes and n not in contradicting else refused
+                    names.setdefault(_key(entry), set()).add(raw)
+    left = {name: raws - chosen.get(name, set()) for name, raws in refused.items()}
+    return {name: raws for name, raws in left.items() if raws}, unsettled
 
 
 class _Library:
@@ -325,6 +343,7 @@ class _Library:
         tracks: list[Track],
         entries: list[Entry],
         refused: dict[Name, set[Raw]],
+        unsettled: dict[Name, set[Raw]],
         variants: str,
         log: logging.Logger,
         report: BindReport | None,
@@ -332,7 +351,8 @@ class _Library:
         self.live = live
         self._raw = SongLookupIndex.from_datasets(datasets, log)
         self.variants = variants
-        self.names = dict.fromkeys((track.artist, track.title) for track in tracks)
+        # Sorted, so that a loss is told of the same track each time.
+        self.names = dict.fromkeys(sorted((t.artist, t.title) for t in tracks))
         # A refusal holds for the name, also when its track is gone for now.
         answered = [(entry.artist, entry.title) for entry in entries]
         self.refused = {
@@ -340,6 +360,25 @@ class _Library:
             for name in dict.fromkeys([*self.names, *answered])
             if (key := Alias(*name).key()) in refused
         }
+        self._unsettled = unsettled
+        self._cited: dict[Position, set[Raw]] = {}
+        axes_of: dict[str, list[str]] = {}
+        for chart, data in live.items():
+            for sid, places in data.placements.items():
+                for axes, at in places:
+                    axes_of[chart] = list(axes)
+                    where = (chart, _edition(axes), at)
+                    self._cited.setdefault(where, set()).add((chart, sid))
+        # Per track, not per name: the tags of two copies may differ.
+        self._tags: dict[Name, list[set[Position]]] = {}
+        for track in tracks:
+            for chart, tagged in track.tagged.items():
+                if (axes := axes_of.get(chart)) is not None:
+                    tag = {
+                        (chart, _edition(dict(zip(axes, values, strict=True))), at)
+                        for values, at in tagged
+                    }
+                    self._tags.setdefault((track.artist, track.title), []).append(tag)
         self._placements = placements_by_song(datasets)
         self._raw_names = {
             (chart, sid): (song.artist, song.title)
@@ -384,6 +423,31 @@ class _Library:
             self._last = (catalog, index, held)
         return self._last[1:]
 
+    def drops(self, name: Name, before: _Held, after: _Held, chosen: set[Raw]) -> bool:
+        """Whether ``chartsgen`` would newly drop a position that a tag of this
+        name holds: it replaces a chart it finds, and leaves the others alone.
+        What the track's own answers refused, or chose otherwise by placing the
+        ``chosen`` songs, is no loss."""
+        if before.positions == after.positions:
+            return False
+        refused = self.refused.get(name, set())
+        unsettled = self._unsettled.get(Alias(*name).key(), set())
+        for tag in self._tags.get(name, ()):  # one chart of one track
+            gone = _overwritten(tag, after) - _overwritten(tag, before)
+            if not gone:
+                continue
+            named = {at for at in tag if at in self._cited}
+            settled = {
+                at
+                for at in named
+                if self._cited[at] & chosen
+                or (self._cited[at] & refused and not self._cited[at] & unsettled)
+            }
+            # A position without a song goes with the rest of its chart.
+            if gone - settled and not (settled and settled == named):
+                return True
+        return False
+
     def ties(self, catalog: Catalog) -> Iterable[list[tuple]]:
         """What a lookup may go through from one to the other: the titles of a
         track, and the names a catalog song is known by."""
@@ -417,6 +481,13 @@ def _edition(axes: dict[str, int]) -> tuple[tuple[str, int], ...]:
     return tuple(sorted(axes.items()))
 
 
+def _overwritten(tag: set[Position], held: _Held) -> set[Position]:
+    """The positions of one chart's tag that ``chartsgen`` would drop."""
+    ((chart, *_), *_) = tag
+    found = {at for at in held.positions if at[0] == chart}
+    return tag - found if found else set()
+
+
 def _place(
     catalog: Catalog,
     requests: list[_Request],
@@ -435,15 +506,14 @@ def _place(
         proposed, changed = _build(catalog, groups, library)
         if not changed:
             return catalog
-        reason = _REFUSED
-        withdrawn = _ruled_out(today, proposed, changed, library)
-        if not withdrawn:
-            reason = _LOSES
-            withdrawn = _costly(before, proposed, changed, library, by_rule)
-        if not withdrawn:
+        if withdrawn := _ruled_out(today, proposed, changed, library):
+            for request in withdrawn:
+                request.wait(_REFUSED)
+        elif costly := _costly(before, proposed, changed, library, by_rule):
+            for request, loser in costly.items():
+                request.wait(_LOSES, loser=loser)
+        else:
             return proposed
-        for request in withdrawn:
-            request.wait(reason)
 
 
 def _retry(
@@ -477,7 +547,7 @@ def _retry(
 
     for (_, request), copy in (alone := outcomes([(r,) for r in copies])).items():
         if copy.reason:
-            copies[request].wait(copy.reason, copy.merge)
+            copies[request].wait(copy.reason, copy.merge, copy.loser)
     near = [
         [r for r in some if not alone[(r,), r].reason]
         for some in _together(list(copies), touching)
@@ -732,26 +802,30 @@ def _costly(
     changed: dict[str, _Group],
     library: _Library,
     by_rule: bool,
-) -> list[_Request]:
+) -> dict[_Request, str]:
     """The requests on a catalog song that costs a track a song or a position
-    it had before."""
+    it had before, or its tag one at the next ``chartsgen``; each with a track
+    that would lose."""
     index, after = library.resolved(proposed)
     # An answer may give its own track another song, in the charts it is about.
-    answered: dict[Name, set[str]] = {}
+    answered: dict[Name, set[Raw]] = {}
     if not by_rule:
         for group in changed.values():
             for request in group.requests:
-                charts = answered.setdefault(_key(request.entry), set())
-                charts.update(chart for chart, _ in request.raws)
-    withdrawn: list[_Request] = []
+                answered.setdefault(_key(request.entry), set()).update(request.raws)
+    withdrawn: dict[_Request, str] = {}
     for name in library.names:
-        own = answered.get(Alias(*name).key(), ())
+        chosen = answered.get(Alias(*name).key(), set())
+        own = {chart for chart, _ in chosen}
         lost = [
             *(before[name].raws - after[name].raws),
             *(before[name].positions - after[name].positions),
         ]
-        if any(at[0] not in own for at in lost):
-            withdrawn += _blamed(_titles(name, library), index, proposed, changed)
+        if any(at[0] not in own for at in lost) or library.drops(
+            name, before[name], after[name], chosen
+        ):
+            for request in _blamed(_titles(name, library), index, proposed, changed):
+                withdrawn.setdefault(request, " - ".join(name))
     return withdrawn
 
 

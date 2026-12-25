@@ -269,6 +269,8 @@ def _seed_lines(seeding: _Seeding, unreadable: list[str], file: Path) -> list[st
         lines.append(f"  {answers} can't be carried out yet:")
     for one in blocked:
         line = f"    {one.artist} - {one.title}: {one.reason}"
+        if one.loser:
+            line += f": {one.loser}"
         if one.merge:
             line += f"; first run: beet chartscatalog merge {' '.join(one.merge)}"
         lines.append(line)

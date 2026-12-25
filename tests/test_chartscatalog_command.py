@@ -19,6 +19,7 @@ from beetsplug.hitlisttag.seedfile import SeedFileError, read_entries, write_ent
 RSRC = Path(__file__).parent / "rsrc"
 HITLISTS = {"top40": ["year", "week"], "top2000": ["year"]}
 TOP = (1970, 1, 1)  # number 1 in the first week
+LOSES = "another track would lose history"
 log = logging.getLogger("test.chartscatalog")
 
 
@@ -651,6 +652,25 @@ def seeding(env, tmp_path):
     return env
 
 
+def _media(env, artist, title, **charts):
+    """A track with a file that holds the same tag."""
+    item = _track(env, artist, title, **charts)
+    path = env.data.parent / f"{item.id}.mp3"
+    path.write_bytes((RSRC / "empty.mp3").read_bytes())
+    media = MediaFile(path)
+    media.charts = json.dumps([_tag(chart, at) for chart, at in charts.items()])
+    media.save()
+    item.path = str(path)
+    item.store()
+    return path
+
+
+def _generated(env, path):
+    """The tag's positions after ``chartsgen``."""
+    env.plugin.generate(env.helper.lib, SimpleNamespace(), [])
+    return {c["name"]: c["positions"] for c in json.loads(MediaFile(path).charts)}
+
+
 def _seed_file(env, **opts):
     _run(env, "seed", str(env.file), **opts)
 
@@ -968,11 +988,12 @@ class TestSeed:
     def test_a_question_the_run_would_settle_stays_until_it_is_written(
         self, seeding, monkeypatch, note
     ):
-        """The other edition's placement makes this track match, but only once
+        """The other version's placement makes this track match, but only once
         it is written."""
-        edition = "Made Up Tune (radio edit)"
+        config["hitlisttag"]["variants"] = "loose"
+        edition = "Made Up Tune (live)"
         key = ("Pretend Act feat. Friend", edition)
-        _track(seeding, *key, top40=[TOP, (1970, 2, 30)])
+        _track(seeding, *key, top40=[TOP])
         monkeypatch.setattr(ui, "input_yn", lambda *a, **k: False)
         _seed_file(seeding)
         _note(seeding, edition, note)
@@ -980,9 +1001,10 @@ class TestSeed:
 
         _seed_file(seeding)
 
-        assert _entries(seeding)[key].reason == "some positions name no song"
+        assert _entries(seeding)[key].reason == "names another version"
         assert seeding.file.read_bytes() == before
         _seed_file(seeding, yes=True)
+        assert _catalog(seeding)["songs"]
         entry = _entries(seeding).get(key)
         assert (entry and entry.note) == note
         before = seeding.file.read_bytes()
@@ -1162,3 +1184,92 @@ class TestSeed:
         with pytest.raises(ui.UserError, match="^hitlisttag: .*review file"):
             _seed_file(seeding, yes=True)
         assert not (seeding.data / "catalog.json").exists()
+
+
+ONE = [(1970, 1, 1), (1970, 2, 2)]
+TWO = [(1980, 1, 5), (1980, 2, 6), (1980, 3, 7)]
+KEPT = {"top40": _tag("top40", TWO)["positions"]}
+FOUND = {"top40": _tag("top40", ONE)["positions"]}
+
+
+class TestSeedKeepsTags:
+    """``chartsgen`` finds nothing for "Act Band - Tune", so it leaves the tag
+    alone; another track's alias would make it find song 1."""
+
+    @pytest.fixture
+    def tagged(self, env, tmp_path):
+        songs = {
+            "1": {"artist": "Act", "title": "Tune"},
+            "2": {"artist": "Act Band", "title": "Tuna"},
+        }
+        editions = [
+            {
+                "axes": {"year": year, "week": week},
+                "size": 40,
+                "entries": [{"position": position, "songs": [sid]}],
+            }
+            for sid, at in (("1", ONE), ("2", TWO))
+            for year, week, position in at
+        ]
+        _dataset(env, "top40", songs, editions)
+        env.file = tmp_path / "review" / "seed.yaml"
+        return env
+
+    @pytest.mark.parametrize("title", ["Tune (radio edit)", "Tune"])
+    def test_an_open_entrys_tag_is_kept(self, tagged, title):
+        """Another edition, or a copy whose tag says another song."""
+        _media(tagged, "Act Band", title, top40=ONE)
+        other = _media(tagged, "Act Band", "Tune", top40=TWO)
+        _seed_file(tagged, yes=True)
+
+        entries = read_entries(tagged.file)
+        assert [e.placed for e in entries] == [None, None]
+        assert LOSES in {e.reason for e in entries}
+        assert _generated(tagged, other) == KEPT
+
+        before = tagged.file.read_bytes()
+        _seed_file(tagged, yes=True)
+        assert tagged.file.read_bytes() == before
+
+    def test_an_answer_waits_and_names_who_would_lose(self, tagged, capsys):
+        remix = "Tune (Someone remix)"
+        _media(tagged, "Act Band", remix, top40=ONE)
+        other = _media(tagged, "Act Band", remix, top40=TWO)
+        _seed_file(tagged, yes=True)
+
+        def answer(raw, value):
+            entries = read_entries(tagged.file)
+            for entry in entries:
+                if entry.charts["top40"][0][0] == raw:
+                    entry.answer = value
+            write_entries(tagged.file, entries)
+
+        answer("1", True)
+        capsys.readouterr()
+        _seed_file(tagged, yes=True)
+        out = capsys.readouterr().out
+        assert (
+            f"    Act Band - {remix}: another track would lose history: "
+            f"Act Band - {remix}\n"
+        ) in out
+        assert _generated(tagged, other) == KEPT
+
+        # Its own answer lifts the wait: the tag wasn't its history.
+        answer("2", False)
+        capsys.readouterr()
+        _seed_file(tagged, yes=True)
+        assert "1 by answer\n  1 answered no" in capsys.readouterr().out
+        assert _generated(tagged, other) == FOUND
+
+    def test_a_no_lets_the_other_edition_be_placed(self, tagged):
+        edit = "Tune (radio edit)"
+        placed = _media(tagged, "Act Band", edit, top40=ONE[:1])
+        _media(tagged, "Act Band", "Tune", top40=TWO)
+        _seed_file(tagged, yes=True)
+        assert _entries(tagged)[("Act Band", edit)].placed is None
+
+        _answer(tagged, {"Tune": False})
+        _seed_file(tagged, yes=True)
+
+        assert _entries(tagged)[("Act Band", edit)].placed == "@1"
+        assert _generated(tagged, placed) == FOUND
