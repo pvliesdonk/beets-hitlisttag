@@ -648,12 +648,13 @@ described below.
 beet chartscatalog seed FILE
 ```
 
-`seed` reads the `charts` field of every track in the library, the dataset
-and the catalog. It looks for tracks whose tag holds positions `chartsgen`
-wouldn't find, and looks up which raw songs stand at those positions. The
-clear cases become catalog songs: the raw songs are linked and the track's
-name is added as an alias. The rest waits in FILE, the review file, for your
-answer. `seed` never writes `CHARTS` tags; run `chartsgen` afterwards for that.
+`seed` reads the dataset, the catalog and the `charts` field of every track in
+the beets database, not the tags in the files. It looks for tracks whose tag
+holds positions `chartsgen` wouldn't find, and looks up which raw songs stand
+at those positions. The clear cases become catalog songs: the raw songs are
+linked and the track's name is added as an alias. The rest waits in FILE, the
+review file, for your answer. `seed` never writes `CHARTS` tags; run
+`chartsgen` afterwards for that.
 
 1. Run it with a file name of your choice. The file is created if it doesn't
    exist, and can't be in `dataset_dir`.
@@ -692,11 +693,14 @@ chart in its tag that has a dataset:
   holds;
 - the titles are the same, apart from spaces and suffixes that name the same
   recording (see [`chartsgen`](#chartsgen)); and
-- the artists share a word other than joining words such as *feat* or *and*.
+- the artists share a word other than joining words such as *feat* or *and*,
+  or are the same apart from spaces.
 
 The last two aren't checked where `chartsgen` already finds the tagged
-positions, unless it had to drop a version suffix under `variants: loose`. A track that is clear by itself still waits when placing it would
-join separate songs or cost another track its history.
+positions, unless it had to drop a version suffix under `variants: loose`. A
+track that is clear by itself still waits when placing it would join separate
+songs or cost another track its history, or when you answered `no` for its
+name before.
 
 **The review file** is YAML, with one entry for each track name and the songs
 its tags point to:
@@ -720,8 +724,9 @@ its tags point to:
 | `note` | Yours: free text |
 | `placed` | The catalog song it went to, such as `'@2'`; written by the command |
 
-Edit only `answer` and `note`. YAML drops the text after a `#`, so the command
-refuses a file with a comment in it; put a note with a `#` in quotes.
+Edit only `answer` and `note`. Put a note that holds a `#`, or a colon followed
+by a space, in quotes. YAML reads the first as the start of a comment and the
+second as a new field, and the command refuses the file.
 
 | Answer | Effect |
 | --- | --- |
@@ -731,22 +736,47 @@ refuses a file with a comment in it; put a note with a `#` in quotes.
 | empty | A `clear` entry is placed; any other waits. |
 
 A list can change the tag. If the track's tag also has the positions of a
-version you left out, the next `chartsgen` drops them. After a `no`, the
-track matches as it did before: `chartsgen` leaves a chart alone when it finds
-nothing for it. Where the reason was `chartsgen finds other positions`, it
-still finds those, and writes them over the tag's.
+version you left out, the next `chartsgen` drops them. After a `no`,
+`chartsgen` leaves a chart alone when it finds nothing for the track. Where it
+finds positions of its own, whatever the entry's reason says, it writes them
+over the tag's.
 
 **No other track loses history.** Before it proposes anything, the command
 looks up every track in the library, tagged or not, with the catalog as it is
-and as it would be. A placement that would cost another track a position or a
-song it gets now is held back. Only the answered track itself can lose
-something, when your answer chose another song for it.
+and as it would be. It holds back a placement that would cost another track:
+
+- a position or a song that `chartsgen` finds for it now; or
+- a position in its tag. `chartsgen` leaves a chart in the tag alone while it
+  finds nothing for it, and replaces it once a placement makes it find another
+  song.
+
+This holds for the rule's placements and for your answers. An answer can only
+cost the answered track itself something. A copy or another edition with an
+entry of its own counts as another track. Two things are no loss: tagged
+positions that `chartsgen` replaces already, and those the other track's own
+answer refused, with a `no` or a list that leaves their song out.
+
 Seeding adds links and aliases; it never joins, renames or takes apart a
 catalog song you already have.
 
-An answer that can't be carried out waits, and the report says why. Where a
-merge would solve it, it gives the `beet chartscatalog merge` command to run
-first.
+**Why an entry waits.** An entry without an answer has its reason in FILE. For
+an answer that can't be carried out, the report gives the reason.
+
+| Reason | Meaning | What to do |
+| --- | --- | --- |
+| `several songs fit` | The tagged positions belong to more than one raw song of a chart. | Answer with a list, or `no`. |
+| `names another version` | The titles differ by a version, such as a remix or a live recording. | `yes` if that version is the one that charted, else `no`. |
+| `title differs`, `artist differs`, `title and artist differ` | The names are too different to trust the tag. | `yes` if it is the same song, else `no`. |
+| `chartsgen finds other positions` | By the track's name, `chartsgen` finds another song or run than the tag has. | `yes` if the tag is right, `no` if `chartsgen` is. |
+| `some positions name no song` | The dataset has nothing at some of the tagged positions. | `yes` if the songs shown are right; the next `chartsgen` then drops the other positions. |
+| `answered no before` | It is clear, but you answered `no` for this name earlier. | Answer this one too. |
+| `joins separate songs` | Placing it would bring together two catalog songs, or two raw songs of one chart. | Run the command the report gives, if it gives one. If they are one song, merge them with `beet chartscatalog merge`; else answer `no`. |
+| `another track would lose history` | See above. For an answer, the report names a track that would lose. | Answer that track's entry: a `no` there lifts the wait. If it has no entry, answer `no` here, or correct that track's name or tag. The track can also be this one, when its tag has another chart whose positions name no song; then correct its tag. |
+| `an answer rules this out` | Placing it would give a track a song that its own answer refused. | Change one of the two answers. |
+| `it has two different answers` | Two entries ask the same about one name and disagree. | Make the answers the same. |
+| `a song it shows can't be found today` | The dataset no longer has the song under that name, or lacks the chart. | Acquire the chart again, or answer the new entry if there is one. |
+| `a catalog link needs re-linking first` | The catalog song has a broken link. | Run `beet chartscatalog check`, and fix what it lists. |
+| `its name matches nothing` | The artist or title has no letters or digits. | Correct the track's name, or answer `no`. |
 
 A raw song belongs to one catalog song. When a double A-side is a single raw
 song in the dataset, its two sides can't each become a song of their own. If you
@@ -756,15 +786,17 @@ wait. Answer `no` for one side to keep them apart.
 
 **What stays in the file.** Entries with an answer and entries that are placed
 stay, also when the track is gone. An open entry that no longer applies is
-dropped, unless it has a note; then it stays until you delete it. An answer
-belongs to the names, not the ids, so it survives a re-acquisition. A song
-that can no longer be found under its name is asked about again. If the file changes
-while the command runs or waits at the prompt, it stops rather than overwrite
-your edit; run it again.
+dropped, unless it has a note. Then it stays until you clear the note; the
+next run removes it. An answer belongs to the names, not the ids, so it
+survives a re-acquisition. A song that can no longer be found under its name
+is asked about again. If the file changes while the command runs or waits at
+the prompt, it stops rather than overwrite your edit; run it again.
 
 **Undoing a placement** takes two steps, both before the next `seed`. Changing
 the answer alone doesn't take a placed entry out of the catalog, and a dropped
-song without a `no` is placed again.
+song without a `no` is placed again. If you change the answer first, to `no`
+or to a list that leaves out a linked song, the report names the entry and the
+command to run.
 
 1. Take it out of the catalog. The entry's `placed` names the song, and
    `show` lists its aliases and links:
@@ -782,11 +814,16 @@ song without a `no` is placed again.
    beet chartscatalog unalias @4 "Twin Sides - Right Side"
    ```
 
+   A track spelled like one of the song's linked songs still reaches it without
+   the alias, and keeps its `placed` mark. Then also remove that link
+   (`beet chartscatalog unlink @4 CHART:ID`), or drop the song.
+
 2. Set the entry's `answer` to `no`.
 
-The next `seed` removes the `placed` mark, and puts back any other track that
-was on a dropped song. Tags that `chartsgen` has already written stay as they
-are.
+The next `seed` removes the `placed` mark, and puts back other tracks that were
+on a dropped song. One that could only return by giving the refused track that
+history again waits, with the reason `an answer rules this out`. Tags that
+`chartsgen` has already written stay as they are.
 
 ## Keeping the dataset current
 

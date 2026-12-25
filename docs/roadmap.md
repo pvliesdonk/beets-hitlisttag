@@ -576,7 +576,7 @@ remain. `derived`.
   project made them.
   *Resolved (2026-12-25, the seeding run on copies of the owner's
   data):* the tags are a good seed. Of 7,463 tagged tracks among 9,250,
-  5,662 already matched. The others gave 1,746 questions: 837 the rule
+  5,662 already matched. The others gave 1,746 entries: 837 the rule
   calls clear and 909 it doesn't.
 
   | Why uncertain | Entries |
@@ -597,12 +597,12 @@ remain. `derived`.
   by answer, giving 1,461 catalog songs with 1,461 aliases and 3,187
   links, after which 7,048 tracks match. No track of the 9,250 lost a
   position or changed song, and over 1,400 gained. Two answers can't be
-  carried out: two titles share one chart entry (the sides of a double
-  A-side, and a song with its remix), and an entry belongs to one song. Not covered: 147 tagged charts without a
-  dataset (kerst 57, zwaarstelijst 90) and 3 tags that can't be parsed.
-  `evidenced` (the run: #164's PR). What needs judgement is mostly the title:
-  another spelling, or another version than the one that charted.
-  `derived`.
+  carried out (a double A-side and a song with its remix): in each, two
+  titles share one chart entry, and giving each title its own answer isn't
+  possible. Not covered: 147 tagged charts without a dataset (kerst 57,
+  zwaarstelijst 90) and 3 tags that can't be parsed. `evidenced` (the run:
+  #164's PR). What needs judgement is mostly the title: another spelling, or
+  another version than the one that charted. `derived`.
 - **Curation medium.** Hand-maintained file(s) in the dataset
   directory, beets commands, or both. The owner left it to the catalog's
   brainstorm
@@ -1184,7 +1184,9 @@ remain. `derived`.
   version is the one that charted; seeding only adds links and aliases;
   only an answer may put two raw songs of one chart in one catalog song; a
   placement that would cost another track a position or a song is held
-  back; and the command writes no tags. `derived`. Real-data run, on
+  back, also a position that only its tag holds and the next `chartsgen`
+  would replace, unless that track's own answer refused it; and the command
+  writes no tags. `derived`. Real-data run, on
   copies of the owner's library and charts: the counts are under *Seed
   quality*, now resolved. The first run takes 14 s and the second 10 s,
   and the second changes no byte; `chartscatalog check` ends clean. On 31
