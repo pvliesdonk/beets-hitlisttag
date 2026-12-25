@@ -397,19 +397,22 @@ def _placed(
     return f"@{sid}" if song_of(entry, named, catalog) == sid else None
 
 
-def names_of(entry: Entry) -> list[tuple[str, str]]:
+def names_of(entry: Entry, variants: str = "recording") -> list[tuple[str, str]]:
     """The match keys an entry's track goes by: its title and, as an alias may
-    have dropped a suffix, the shorter ones."""
-    titles = (entry.title, *shorter_titles(entry.title, "recording"))
+    have dropped a suffix, the shorter ones, which ``strict`` never tries."""
+    titles = (entry.title, *shorter_titles(entry.title, variants))
     return [(match_key(entry.artist), match_key(title)) for title in titles]
 
 
 def song_of(
-    entry: Entry, named: Mapping[tuple[str, str], set[str]], catalog: Catalog
+    entry: Entry,
+    named: Mapping[tuple[str, str], set[str]],
+    catalog: Catalog,
+    variants: str = "recording",
 ) -> str | None:
     """The catalog song an entry's name leads to. As the lookup does: by an
     alias, else by a linked raw song's name, which ``named`` has."""
-    for key in names_of(entry):
+    for key in names_of(entry, variants):
         owner = catalog.alias_owner(key)
         if owner is None and len(named.get(key, ())) == 1:
             (owner,) = named[key]

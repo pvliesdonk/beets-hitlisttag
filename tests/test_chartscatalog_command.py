@@ -1469,3 +1469,20 @@ class TestSeedAnswerChanged:
         _answer(seeding, {"Nonsense": False})
         out, lines, _ = self._advised(seeding, capsys)
         assert "  1 answered no\n" in out and lines == []
+
+    def test_a_no_that_strict_keeps_off_the_song_needs_no_advice(self, seeding, capsys):
+        """The other edition's alias is this one's shorter title, which
+        ``strict`` never tries."""
+        config["hitlisttag"]["variants"] = "strict"
+        edition = "Made Up Tune (radio edit)"
+        _track(seeding, "Pretend Act feat. Friend", edition, top40=[TOP])
+        _seed_file(seeding, yes=True)
+        (seeding.data / "catalog.json").unlink()
+        _answer(seeding, {edition: False})
+        _seed_file(seeding, yes=True)
+        entries = _entries(seeding)
+        assert entries[("Pretend Act feat. Friend", "Made Up Tune")].placed == "@1"
+
+        out, lines, _ = self._advised(seeding, capsys)
+
+        assert "  1 answered no\n" in out and lines == []

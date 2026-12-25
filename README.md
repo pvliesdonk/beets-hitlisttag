@@ -739,7 +739,9 @@ A list can change the tag. If the track's tag also has the positions of a
 version you left out, the next `chartsgen` drops them. After a `no`,
 `chartsgen` leaves a chart alone when it finds nothing for the track. Where it
 finds positions of its own, whatever the entry's reason says, it writes them
-over the tag's.
+over the tag's. A `no` also says that the tagged positions aren't this track's
+history. So placing another track may later make `chartsgen` find a song for
+this one, and replace them. The same goes for the songs a list leaves out.
 
 **No other track loses history.** Before it proposes anything, the command
 looks up every track in the library, tagged or not, with the catalog as it is

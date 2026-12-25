@@ -343,23 +343,32 @@ class Leftover:
 
 
 def leftovers(
-    entries: list[Entry], catalog: Catalog, live: Mapping[str, LiveChart]
+    entries: list[Entry],
+    catalog: Catalog,
+    live: Mapping[str, LiveChart],
+    variants: str,
 ) -> list[Leftover]:
     """The entries whose answer refuses what ``catalog`` gives their track: a
     ``no`` for one it holds, and a list that leaves out a song it links."""
+    if variants != "strict":
+        variants = "recording"  # what an alias drops, also under ``loose``
     named = _linked_names(catalog, live)
     todays = [rebind(entry, live) for entry in entries]
     refused, _ = _refused(entries, _contradicting(entries, todays), live)
     placed = placed_songs(entries, catalog, live)
     out = []
     for entry, held in zip(entries, placed, strict=True):
+        sid = song_of(entry, named, catalog, variants)
+        if sid is None:
+            continue
         if entry.answer is False:
-            if held is None:
+            if held != f"@{sid}":
                 continue
-            sid = held.removeprefix("@")
             alone = placed.count(held) == 1
-            commands = _undoing(entry, catalog.songs[sid], live, alone)
-        elif isinstance(entry.answer, list) and (sid := song_of(entry, named, catalog)):
+            commands = _undoing(
+                entry, catalog.songs[sid], live, names_of(entry, variants), alone
+            )
+        elif isinstance(entry.answer, list):
             shown = {
                 (chart, raw)
                 for chart, songs in entry.charts.items()
@@ -377,11 +386,15 @@ def leftovers(
 
 
 def _undoing(
-    entry: Entry, song: CatalogSong, live: Mapping[str, LiveChart], alone: bool
+    entry: Entry,
+    song: CatalogSong,
+    live: Mapping[str, LiveChart],
+    keys: list[Name],
+    alone: bool,
 ) -> list[str]:
-    """What takes an entry's track off ``song``. By a linked raw song's name it
-    gets there without its alias too. ``alone``: no other entry is on it."""
-    keys = names_of(entry)
+    """What takes an entry's track, known by ``keys``, off ``song``. By a linked
+    raw song's name it gets there without its alias too. ``alone``: no other
+    entry is on it."""
     links = {(link.chart, link.song) for link in song.links}
     spelled = {
         (chart, raw)
