@@ -1160,7 +1160,7 @@ class HitlistTag(BeetsPlugin):
             )
         # Until the catalog is written, what it would settle is still a question.
         asking = _marked_by(seeding.entries, catalog, live) + seeding.settling
-        left = leftovers(asking, catalog, live, variants)
+        left = leftovers(asking, catalog, live, tracks, variants)
         change = curate.Change(
             seeding.catalog,
             _seed_lines(seeding, left, catalog, unreadable, file),

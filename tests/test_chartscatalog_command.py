@@ -1400,9 +1400,16 @@ class TestSeedAnswerChanged:
         marks = {e.title: e.placed for e in read_entries(seeding.file)}
         assert (marks["Made Up Tune"], marks["Made Up Tune!"]) == (None, "@1")
 
+    @pytest.mark.parametrize("alone", [True, False])
     @pytest.mark.parametrize("alias", [True, False])
-    def test_no_for_a_track_spelled_like_a_linked_song(self, seeding, capsys, alias):
-        """Without the alias, it still gets there by that song's name."""
+    def test_no_for_a_track_spelled_like_a_linked_song(
+        self, seeding, capsys, alias, alone
+    ):
+        """Without the alias, it still gets there by that song's name. Where
+        another track is on the song, taking the link out could harm its tag."""
+        if alone:
+            for item in seeding.helper.lib.items("artist:'feat. Friend'"):
+                item.remove()
         songs = {"9": {"artist": "Pretend Act ft Friend", "title": "Made Up Tune"}}
         entries = [{"position": 1, "songs": ["9"]}]
         edition = {"axes": {"year": 1999}, "size": 10, "entries": entries}
@@ -1425,7 +1432,11 @@ class TestSeedAnswerChanged:
 
         assert lines == [
             f"    {label}: answered no, but still placed in @1; first run: "
-            f"{first}beet chartscatalog unlink @1 top2000:9"
+            + (
+                f"{first}beet chartscatalog unlink @1 top2000:9"
+                if alone
+                else "beet chartscatalog drop @1"
+            )
         ]
         assert "  1 answered no\n" in after and "first run" not in after
 
@@ -1486,3 +1497,51 @@ class TestSeedAnswerChanged:
         out, lines, _ = self._advised(seeding, capsys)
 
         assert "  1 answered no\n" in out and lines == []
+
+    @pytest.mark.parametrize("shown", [True, False])
+    def test_a_shorter_list_leaves_the_other_tracks_tag_alone(
+        self, seeding, capsys, shown
+    ):
+        """Only linking song 7, the other track would lose it with the link: by
+        its own entry, or without one, by an alias made by hand."""
+        two = _media(seeding, "Someone", "Else", top40=[(1970, 2, 1)])
+        both = [("top40", "6"), ("top40", "7")]
+        _seed_file(seeding, yes=True)
+        _answer(seeding, {"Medley": both, "Else": True if shown else None})
+        if not shown:
+            _run(seeding, "merge", "top40:6", "top40:7", yes=True)
+            _run(seeding, "alias", "@2", "Someone - Else", yes=True)
+        _seed_file(seeding, yes=True)
+        _answer(seeding, {"Medley": both[:1]})
+
+        out, lines, after = self._advised(seeding, capsys)
+
+        assert lines == [
+            "    Medley Act - Medley: @2 still links what the answer leaves out; "
+            "first run: beet chartscatalog drop @2"
+        ]
+        assert "first run" not in after
+        assert _generated(seeding, two) == {
+            "top40": _tag("top40", [(1970, 2, 1)])["positions"]
+        }
+
+    def test_a_no_leaves_the_other_tracks_tag_alone(self, seeding, capsys):
+        """The refused track is spelled like the only song the other one has."""
+        two = _media(seeding, "Someone", "Else", top40=[(1970, 2, 1)])
+        _track(seeding, "Medley Act", "Part Two", top40=[(1970, 1, 5), (1970, 2, 1)])
+        both = [("top40", "6"), ("top40", "7")]
+        _seed_file(seeding, yes=True)
+        _answer(seeding, {"Part Two": both, "Else": True})
+        _seed_file(seeding, yes=True)
+        _answer(seeding, {"Part Two": False})
+
+        out, lines, after = self._advised(seeding, capsys)
+
+        assert lines == [
+            "    Medley Act - Part Two: answered no, but still placed in @2; "
+            "first run: beet chartscatalog drop @2"
+        ]
+        assert "first run" not in after
+        assert _generated(seeding, two) == {
+            "top40": _tag("top40", [(1970, 2, 1)])["positions"]
+        }

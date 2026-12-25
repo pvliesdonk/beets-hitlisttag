@@ -346,10 +346,12 @@ def leftovers(
     entries: list[Entry],
     catalog: Catalog,
     live: Mapping[str, LiveChart],
+    tracks: list[Track],
     variants: str,
 ) -> list[Leftover]:
     """The entries whose answer refuses what ``catalog`` gives their track: a
     ``no`` for one it holds, and a list that leaves out a song it links."""
+    tried = variants
     if variants != "strict":
         variants = "recording"  # what an alias drops, also under ``loose``
     named = _linked_names(catalog, live)
@@ -380,6 +382,21 @@ def leftovers(
             commands = _unlinking(catalog.songs[sid], left)
         else:
             continue
+        # Without the link, another track on the song would find the song's other
+        # links, and ``chartsgen`` would write those over its tag. Dropped, the
+        # song is made again for the tracks that belong there.
+        if any(command.startswith("unlink") for command in commands) and (
+            any(
+                on == f"@{sid}" and other is not entry
+                for other, on in zip(entries, placed, strict=True)
+            )
+            or any(
+                song_of(track, named, catalog, tried) == sid
+                for track in tracks
+                if Alias(track.artist, track.title).key() != _key(entry)
+            )
+        ):
+            commands = [f"drop @{sid}"]
         if commands:
             out.append(Leftover(entry, f"@{sid}", commands))
     return sorted(out, key=lambda one: _by_name(one.entry))

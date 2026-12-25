@@ -22,7 +22,7 @@ import yaml
 from .catalog import Catalog, LiveChart
 from .dataset import _id_sort_key
 from .lookup import match_key
-from .seed import Candidate
+from .seed import Candidate, Track
 from .variants import shorter_titles
 
 _REQUIRED = ("artist", "title", "charts", "reason")
@@ -397,7 +397,9 @@ def _placed(
     return f"@{sid}" if song_of(entry, named, catalog) == sid else None
 
 
-def names_of(entry: Entry, variants: str = "recording") -> list[tuple[str, str]]:
+def names_of(
+    entry: Entry | Track, variants: str = "recording"
+) -> list[tuple[str, str]]:
     """The match keys an entry's track goes by: its title and, as an alias may
     have dropped a suffix, the shorter ones, which ``strict`` never tries."""
     titles = (entry.title, *shorter_titles(entry.title, variants))
@@ -405,7 +407,7 @@ def names_of(entry: Entry, variants: str = "recording") -> list[tuple[str, str]]
 
 
 def song_of(
-    entry: Entry,
+    entry: Entry | Track,
     named: Mapping[tuple[str, str], set[str]],
     catalog: Catalog,
     variants: str = "recording",
