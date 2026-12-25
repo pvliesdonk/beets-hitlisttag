@@ -15,6 +15,7 @@ import logging
 import re
 import unicodedata
 from dataclasses import dataclass, field
+from functools import lru_cache
 
 from .dataset import HitlistData, Song
 
@@ -51,6 +52,9 @@ def normalize(text: str) -> str:
 _DISAMBIGUATOR = re.compile(r"\(\([^)]*\)\)")
 
 
+# Seeding asks for the same names many times over. The bound is well above the
+# names of a large library and all its charts, so it only limits a long run.
+@lru_cache(maxsize=2**18)
 def match_key(text: str) -> str:
     """Normalize an artist or title for matching across sources.
 

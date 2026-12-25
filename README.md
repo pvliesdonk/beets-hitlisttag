@@ -19,8 +19,9 @@ It provides:
   sources, one chart at a time, through pluggable ingestors;
 - a `chartsgen` command that generates `CHARTS` tags from that dataset
   (see [The chart dataset](#the-chart-dataset));
-- a `chartscatalog` command that checks the song catalog against the
-  dataset (see [The song catalog](#the-song-catalog)).
+- a `chartscatalog` command that checks and curates the song catalog, and
+  can seed it from a library that already has `CHARTS` tags (see
+  [The song catalog](#the-song-catalog)).
 
 ## Installation
 
@@ -248,6 +249,11 @@ a song links a raw song at most once; a raw song is linked by at most one
 song. The name `catalog` is reserved:
 don't configure a hitlist called `catalog`, because its dataset file would
 take the catalog's path.
+
+If your library already has `CHARTS` tags from another tool, their positions
+say which chart songs a track stands for, even where the names differ. `beet
+chartscatalog seed` turns that into catalog songs (see
+[Seeding from a tagged library](#seeding-from-a-tagged-library)).
 
 A track resolves in this order: an alias it spells; else the name of a raw
 song that links to exactly one catalog song; else the plain match. A song's
@@ -615,6 +621,7 @@ beet chartscatalog alias REF "ARTIST - TITLE"
 beet chartscatalog unlink @ID CHART:ID
 beet chartscatalog unalias @ID "ARTIST - TITLE"
 beet chartscatalog drop @ID
+beet chartscatalog seed FILE
 ```
 
 A reference is `CHART:ID` (a raw song, as `find` lists them), `@ID` (a
@@ -632,7 +639,201 @@ song matches as it did before. An alias spelled like a raw song another
 catalog song links is refused, since it would take that song's tracks.
 Every change is shown and asks before it is written; `-y` applies without
 asking, and then words must match exactly one song (without `-y`, you pick
-from at most 20 matches). Catalog song ids are never reused.
+from at most 20 matches). Catalog song ids are never reused. `seed` is
+described below.
+
+#### Seeding from a tagged library
+
+```
+beet chartscatalog seed FILE
+```
+
+`seed` reads the dataset, the catalog and the `charts` field of every track in
+the beets database, not the tags in the files. It looks for tracks whose tag
+holds positions `chartsgen` wouldn't find, and looks up which raw songs stand
+at those positions. The clear cases become catalog songs: the raw songs are
+linked and the track's name is added as an alias. The rest waits in FILE, the
+review file, for your answer. `seed` never writes `CHARTS` tags; run
+`chartsgen` afterwards for that.
+
+1. Run it with a file name of your choice. The file is created if it doesn't
+   exist, and can't be in `dataset_dir`.
+
+   ```
+   beet chartscatalog seed seed.yaml
+   ```
+
+2. It writes FILE, prints a report and asks before it writes the catalog
+   (`-y` doesn't ask). After a no, the review file is written and the catalog
+   isn't.
+
+   ```
+   Seeding from 5 tagged tracks:
+     0 already match
+     1 placed by rule, 0 by answer
+     0 answered no
+     4 waiting for an answer in seed.yaml
+   Apply? (y/n)
+   ```
+
+3. Answer the entries that wait, which come first in the file, and run the
+   command again.
+4. Run `beet chartsgen` to write the tags.
+
+A second run with nothing new changes neither the catalog nor the file. The
+report also lists what it can't use: tagged charts without a dataset, tagged
+positions that name no song, and tags it can't read. `beet -v chartscatalog
+seed FILE` shows each placement.
+
+**What is clear.** A track is placed without asking when this holds for every
+chart in its tag that has a dataset:
+
+- all the tagged positions belong to the same, single raw song;
+- `chartsgen` finds nothing for that chart, or already finds what the tag
+  holds;
+- the titles are the same, apart from spaces and suffixes that name the same
+  recording (see [`chartsgen`](#chartsgen)); and
+- the artists share a word other than joining words such as *feat* or *and*,
+  or are the same apart from spaces.
+
+The last two aren't checked where `chartsgen` already finds the tagged
+positions, unless it had to drop a version suffix under `variants: loose`. A
+track that is clear by itself still waits when placing it would join separate
+songs or cost another track its history, or when you answered `no` for its
+name before.
+
+**The review file** is YAML, with one entry for each track name and the songs
+its tags point to:
+
+```yaml
+- artist: Paper Boats
+  title: Harbor Lights
+  charts:
+    top40: [41 The Paper Boats - Harbour Lights, 42 The Paper Boats - Harbour Lights (Ghost Mix)]
+  reason: several songs fit
+  answer:
+  note:
+```
+
+| Field | Meaning |
+| --- | --- |
+| `artist`, `title` | The track's name in your library |
+| `charts` | Per chart, the raw songs at the tagged positions, each with its id in front |
+| `reason` | `clear`, or why it waits |
+| `answer` | Yours to fill in: `yes`, `no` or a list |
+| `note` | Yours: free text |
+| `placed` | The catalog song it went to, such as `'@2'`; written by the command |
+
+Edit only `answer` and `note`. Put a note that holds a `#`, or a colon followed
+by a space, in quotes. YAML reads the first as the start of a comment and the
+second as a new field, and the command refuses the file.
+
+| Answer | Effect |
+| --- | --- |
+| `yes` | Links all the songs shown. Not possible where a chart shows several; that needs a list. |
+| `[top40:41]` | Links only the songs listed, as `chart:id`. List every song to keep, in every chart. |
+| `no` | Places nothing, now or in a later run, also when the entry is `clear`. |
+| empty | A `clear` entry is placed; any other waits. |
+
+A list can change the tag. If the track's tag also has the positions of a
+version you left out, the next `chartsgen` drops them. After a `no`,
+`chartsgen` leaves a chart alone when it finds nothing for the track. Where it
+finds positions of its own, whatever the entry's reason says, it writes them
+over the tag's. A `no` also says that the tagged positions aren't this track's
+history. So placing another track may later make `chartsgen` find a song for
+this one, and replace them. The same goes for the songs a list leaves out.
+
+**No other track loses history.** Before it proposes anything, the command
+looks up every track in the library, tagged or not, with the catalog as it is
+and as it would be. It holds back a placement that would cost another track:
+
+- a position or a song that `chartsgen` finds for it now; or
+- a position in its tag. `chartsgen` leaves a chart in the tag alone while it
+  finds nothing for it, and replaces it once a placement makes it find another
+  song.
+
+This holds for the rule's placements and for your answers. An answer can only
+cost the answered track itself something. A copy or another edition with an
+entry of its own counts as another track. Two things are no loss: tagged
+positions that `chartsgen` replaces already, and those the other track's own
+answer refused, with a `no` or a list that leaves their song out.
+
+Seeding adds links and aliases; it never joins, renames or takes apart a
+catalog song you already have.
+
+**Why an entry waits.** An entry without an answer has its reason in FILE. For
+an answer that can't be carried out, the report gives the reason.
+
+| Reason | Meaning | What to do |
+| --- | --- | --- |
+| `several songs fit` | The tagged positions belong to more than one raw song of a chart. | Answer with a list, or `no`. |
+| `names another version` | The titles differ by a version, such as a remix or a live recording. | `yes` if that version is the one that charted, else `no`. |
+| `title differs`, `artist differs`, `title and artist differ` | The names are too different to trust the tag. | `yes` if it is the same song, else `no`. |
+| `chartsgen finds other positions` | By the track's name, `chartsgen` finds another song or run than the tag has. | `yes` if the tag is right, `no` if `chartsgen` is. |
+| `some positions name no song` | The dataset has nothing at some of the tagged positions. | `yes` if the songs shown are right; the next `chartsgen` then drops the other positions. |
+| `answered no before` | It is clear, but you answered `no` for this name earlier. | Answer this one too. |
+| `joins separate songs` | Placing it would bring together two catalog songs, or two raw songs of one chart. | Run the command the report gives, if it gives one. If they are one song, merge them with `beet chartscatalog merge`; else answer `no`. |
+| `another track would lose history` | See above. For an answer, the report names a track that would lose. | Answer that track's entry: a `no` there lifts the wait. Or answer `no` here, or correct that track's name or tag. For a `clear` entry it can be this track itself, when the tag has a chart whose positions name no song: a `yes` places it, and the next `chartsgen` may replace that chart. |
+| `an answer rules this out` | Placing it would give a track a song that its own answer refused. | Change one of the two answers. |
+| `it has two different answers` | Two entries ask the same about one name and disagree. | Make the answers the same. |
+| `a song it shows can't be found today` | The dataset no longer has the song under that name, or lacks the chart. | Acquire the chart again, or answer the new entry if there is one. |
+| `a catalog link needs re-linking first` | The catalog song has a broken link. | Run `beet chartscatalog check`, and fix what it lists. |
+| `its name matches nothing` | The artist or title has no letters or digits. | Correct the track's name, or answer `no`. |
+
+Two editions, such as *Tune* and *Tune (radio edit)*, can both have the right
+tag for different songs and still both wait. Answer `yes` for both, and give
+each its own song with `beet chartscatalog alias REF "ARTIST - TITLE"`, where
+REF is the raw song its entry shows, such as `top40:41`. Then run `seed` again.
+
+A raw song belongs to one catalog song. When a double A-side is a single raw
+song in the dataset, its two sides can't each become a song of their own. If you
+answer `yes` for both, they become one catalog song and each gets the other's
+history, or, where the sides have separate entries as well, an answer may
+wait. Answer `no` for one side to keep them apart.
+
+**What stays in the file.** Entries with an answer and entries that are placed
+stay, also when the track is gone. An open entry that no longer applies is
+dropped, unless it has a note. Then it stays until you clear the note; the
+next run removes it. An answer belongs to the names, not the ids, so it
+survives a re-acquisition. A song that can no longer be found under its name
+is asked about again. If the file changes while the command runs or waits at
+the prompt, it stops rather than overwrite your edit; run it again.
+
+**Undoing a placement** takes two steps, both before the next `seed`. Changing
+the answer alone doesn't take a placed entry out of the catalog, and a dropped
+song without a `no` is placed again. If you change the answer first, to `no`
+or to a list that leaves out a linked song, the report names the entry and the
+command to run.
+
+1. Take it out of the catalog. The entry's `placed` names the song, and
+   `show` lists its aliases and links:
+
+   ```
+   beet chartscatalog show @1
+   beet chartscatalog drop @1
+   ```
+
+   `drop` removes the whole song, including anything you added to it by hand.
+   If the song should stay for other tracks, remove only this track's alias,
+   spelled as `show` lists it:
+
+   ```
+   beet chartscatalog unalias @4 "Twin Sides - Right Side"
+   ```
+
+   A track spelled like one of the song's linked songs still reaches it without
+   the alias, and keeps its `placed` mark. Then drop the song after all: other
+   tracks may be on it because of that link, and `chartsgen` would write the
+   wrong positions to them if you only removed the link.
+
+2. Set the entry's `answer` to `no`.
+
+The next `seed` removes the `placed` mark, and puts back other tracks that were
+on a dropped song. One that could only return by giving the refused track that
+history again waits, with the reason `an answer rules this out`. Answer the
+entries that wait before you run `chartsgen`: a track that is off its song can
+match another one by name. Tags that `chartsgen` has already written stay as
+they are.
 
 ## Keeping the dataset current
 
@@ -729,7 +930,8 @@ hitlist name.
 The `variants` key sets which version suffixes `chartsgen` may drop from a
 track's title to find it (see [`chartsgen`](#chartsgen)): `strict`,
 `recording` (the default) or `loose`. Any other value makes `chartsgen` stop
-with an error; other commands don't read the key.
+with an error. `chartscatalog seed` reads it too, to know what `chartsgen`
+would find; other commands don't.
 
 ```yaml
 hitlisttag:

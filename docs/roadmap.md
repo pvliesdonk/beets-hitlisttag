@@ -569,6 +569,40 @@ remain. `derived`.
   unrelated to the entry their positions name (`evidenced`:
   [#160](https://github.com/pvliesdonk/beets-hitlisttag/issues/160)).
   The seeding run still decides the rest. `derived`.
+  *How the tags were made (2026-12-24, `stated`):* they "were curated
+  manually, mostly with musicbrainz picard and some manual scripts with
+  mechanical rules for matching. They are not perfect, but not bad
+  either". This replaces the `derived` guess above that the old tagger
+  project made them.
+  *Resolved (2026-12-25, the seeding run on copies of the owner's
+  data):* the tags are a good seed. Of 7,463 tagged tracks among 9,250,
+  5,662 already matched. The others gave 1,746 entries: 837 the rule
+  calls clear and 909 it doesn't.
+
+  | Why uncertain | Entries |
+  | --- | --- |
+  | title differs | 555 |
+  | names another version | 226 |
+  | several songs fit | 59 |
+  | artist differs | 40 |
+  | title and artist differ | 15 |
+  | `chartsgen` finds other positions | 14 |
+
+  An agent read all 837 clear entries: every one names the right song,
+  and 4 are another recording than the one that charted. It answered
+  those 4 and the uncertain ones: 520 yes, 110 with a list of songs, 258
+  no, and 25 left open. A blind second judge agreed on 92 of 100 and
+  found 2 real errors; the kind they came from was read again, which
+  corrected 4 answers in all and reopened 6. Placed: 833 by rule and 628
+  by answer, giving 1,461 catalog songs with 1,461 aliases and 3,187
+  links, after which 7,048 tracks match. No track of the 9,250 lost a
+  position or changed song, and over 1,400 gained. Two answers can't be
+  carried out (a double A-side and a song with its remix): in each, two
+  titles share one chart entry, and giving each title its own answer isn't
+  possible. Not covered: 147 tagged charts without a dataset (kerst 57,
+  zwaarstelijst 90) and 3 tags that can't be parsed. `evidenced` (the run:
+  #164's PR). What needs judgement is mostly the title: another spelling, or
+  another version than the one that charted. `derived`.
 - **Curation medium.** Hand-maintained file(s) in the dataset
   directory, beets commands, or both. The owner left it to the catalog's
   brainstorm
@@ -661,6 +695,17 @@ remain. `derived`.
   tiny, milestone 9 shrinks — a possible change of direction, recorded here
   so it is checked rather than assumed. Resolved by: refining milestone 9 on
   the unmatched-track evidence from milestones 6–8. `derived`.
+- **Asking an LLM when unsure.** The owner, on who judges the uncertain
+  matches: "My ideal version would be a combination, where the plugin would
+  do an llm call if unsure. That seems like future work though". `stated`
+  (2026-12-24). Seeding's review file is where it would plug in: each
+  entry holds the question, the options and the reason, and takes an
+  answer and a note from a person, an agent or a program alike. Unknown
+  are which service, how a user sets it up and pays for it, and how far
+  its answers may be trusted unread. Not knowing changes nothing now.
+  Resolved by: refining milestone 9
+  ([#73](https://github.com/pvliesdonk/beets-hitlisttag/issues/73)).
+  `derived`.
 - **External-ID enrichment.** Whether attaching MusicBrainz (or other)
   identifiers to songs in the dataset pays for itself as a match path —
   amortized once in the dataset, never per-library as in the old tagger
@@ -1127,6 +1172,29 @@ remain. `derived`.
   merging the two spellings of *Born in the U.S.A.* added its 27 Top 2000
   editions, a repeat run rewrote nothing, and a broken link left the chart's
   object alone. `evidenced` (the run: #165's PR).
+- 2026-12-25 — #164 built: `chartscatalog seed` makes catalog songs from
+  the `CHARTS` tags a library already has. A tag's positions say which raw
+  songs a track stands for; a rule places the clear cases, and the others
+  wait in a review file for an answer. Owner decisions (2026-12-24): the
+  rules place what is clear, and the agent working on the issue judges the
+  rest once, picked over the plugin looking songs up and over a one-off
+  without a command; and the plugin asking an LLM when unsure is future
+  work (see *Asking an LLM when unsure*). `stated`. Approved with the
+  design: a track named as another version gets the history only if that
+  version is the one that charted; seeding only adds links and aliases;
+  only an answer may put two raw songs of one chart in one catalog song; a
+  placement that would cost another track a position or a song is held
+  back, also a position that only its tag holds and the next `chartsgen`
+  would replace, unless that track's own answer refused it; and the command
+  writes no tags. `derived`. Real-data run, on
+  copies of the owner's library and charts: the counts are under *Seed
+  quality*, now resolved. The first run takes 14 s and the second 10 s,
+  and the second changes no byte; `chartscatalog check` ends clean. On 31
+  copied files, `chartsgen` took nothing from the confirmed tracks, left the
+  tag of tracks answered no or left open alone, dropped the other version's
+  positions where the answer was a list, and rewrote nothing on a second
+  run. Applying it to the owner's own library is the owner's step.
+  `evidenced` (the run: #164's PR). No change to direction or ordering.
 
 [n116]: https://github.com/pvliesdonk/beets-hitlisttag/issues/116#issuecomment-5967254464
 [n172]: https://github.com/pvliesdonk/beets-hitlisttag/issues/172#issuecomment-5995755414
