@@ -121,11 +121,20 @@ def _no_tag_lost(catalog, datasets, entries, tracks, variants, result):
         answered = [
             e for e in entries if e.answer is not None and _name(e) == _name(track)
         ]
+        charts = live_charts(datasets)
+        own = any(
+            id(e) in placed and _chose(e, chart, raw) and at in track.tagged[chart]
+            for e in answered
+            for chart in e.charts.keys() & track.tagged.keys()
+            for raw, _ in e.charts[chart]
+            for axes, n in charts[chart].placements.get(raw, [])
+            for at in [((axes["year"],), n)]
+        )
         for chart, tagged in track.tagged.items():
             dropped = tagged - after.get(chart, tagged)
             if not dropped & before.get(chart, tagged):
                 continue
-            songs = live_charts(datasets)[chart]
+            songs = charts[chart]
             settled = {}
             for at in tagged:
                 cited = {
@@ -140,7 +149,7 @@ def _no_tag_lost(catalog, datasets, entries, tracks, variants, result):
                         for e in answered
                         for raw, label in e.charts.get(chart, [])
                     )
-            whole = bool(settled) and all(settled.values())
+            whole = all(settled.values()) if settled else own
             for at in dropped & before.get(chart, tagged):
                 assert settled.get(at, whole), (track, chart, at)
 
@@ -1568,6 +1577,22 @@ def test_an_answer_may_cost_its_own_track_a_position_without_a_song():
 
     assert _placed(result) == [TUNE]
     assert _waiting(waiting) == {TUNE: LOSES}
+
+
+@pytest.mark.parametrize("answer", [None, True])
+def test_only_an_answer_costs_a_track_its_chart_without_songs(answer):
+    """No entry can ask about top100, whose tagged position names no song, and
+    the placement makes ``chartsgen`` find another one there."""
+    datasets = [ONE[0], _chart("top100", ("5", "PM Act", "Tune"))]
+    copy = _track(*TUNE, top100=99)
+
+    def waiting(*tracks):
+        return _waiting(_seed(datasets, [*tracks], answers={TUNE: answer}))
+
+    assert waiting(_track(*TUNE, top40=1, top100=99)) == (
+        {} if answer else {TUNE: LOSES}
+    )
+    assert waiting(_track(*TUNE, top40=1), copy) == {TUNE: LOSES}
 
 
 def test_an_answer_may_cost_its_own_track_the_worse_of_two_positions():

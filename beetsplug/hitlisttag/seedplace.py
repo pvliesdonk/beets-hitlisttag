@@ -449,15 +449,18 @@ class _Library:
                     where = (chart, _edition(axes), at)
                     self._cited.setdefault(where, set()).add((chart, sid))
         # Per track, not per name: the tags of two copies may differ.
-        self._tags: dict[Name, list[set[Position]]] = {}
+        self._tags: dict[Name, list[list[set[Position]]]] = {}
         for track in tracks:
-            for chart, tagged in track.tagged.items():
-                if (axes := axes_of.get(chart)) is not None:
-                    tag = {
-                        (chart, _edition(dict(zip(axes, values, strict=True))), at)
-                        for values, at in tagged
-                    }
-                    self._tags.setdefault((track.artist, track.title), []).append(tag)
+            tag = [
+                {
+                    (chart, _edition(dict(zip(axes, values, strict=True))), at)
+                    for values, at in tagged
+                }
+                for chart, tagged in track.tagged.items()
+                if (axes := axes_of.get(chart)) is not None
+            ]
+            if tag:
+                self._tags.setdefault((track.artist, track.title), []).append(tag)
         self._placements = placements_by_song(datasets)
         self._raw_names = {
             (chart, sid): (song.artist, song.title)
@@ -511,20 +514,22 @@ class _Library:
             return False
         refused = self.refused.get(name, set())
         unsettled = self._unsettled.get(Alias(*name).key(), set())
-        for tag in self._tags.get(name, ()):  # one chart of one track
-            gone = _overwritten(tag, after) - _overwritten(tag, before)
-            if not gone:
-                continue
-            named = {at for at in tag if at in self._cited}
-            settled = {
-                at
-                for at in named
-                if self._cited[at] & chosen
-                or (self._cited[at] & refused and not self._cited[at] & unsettled)
-            }
-            # A position without a song goes with the rest of its chart.
-            if gone - settled and not (settled and settled == named):
-                return True
+        for charts in self._tags.get(name, ()):  # one track's
+            own = any(self._cited.get(at, set()) & chosen for at in chain(*charts))
+            for tag in charts:
+                gone = _overwritten(tag, after) - _overwritten(tag, before)
+                named = {at for at in tag if at in self._cited}
+                settled = {
+                    at
+                    for at in named
+                    if self._cited[at] & chosen
+                    or (self._cited[at] & refused and not self._cited[at] & unsettled)
+                }
+                # A position without a song goes with the rest of its chart, or
+                # with the track's answer where the whole chart names none.
+                whole = settled == named if named else own
+                if gone - settled and not whole:
+                    return True
         return False
 
     def ties(self, catalog: Catalog) -> Iterable[list[tuple]]:
